@@ -106,5 +106,5 @@ Verified the same day: kill the process, the task brings it back.
 | Brief says STALE | The click happened while the relay was down; click again |
 | Verdicts queued but nothing changes on Nexus | Poll disarmed; load any Nexus page. `relay-ensure.ps1 -Status` shows `decisions PENDING pickup` until then |
 | `queue-decisions.py` refuses: pending batch | The extension has not fetched the last batch; load a Nexus page, do not delete the file |
-| `queue-decisions.py` refuses: not sent today | The id was not on any page reported today; the user must send that page |
+| `queue-decisions.py` refuses: not sent today | The id was not on any page reported today. The page report is built from mod tiles on a listing, so a single mod page produces no report at all. Either open the listing that contains it, or, when the user called the skip from a direct link, record the reason and use `--reasoned` |
 | Task exists but relay keeps dying | `relay.log` has the bind error; `Get-ScheduledTaskInfo NexusCurationRelay` has LastTaskResult |

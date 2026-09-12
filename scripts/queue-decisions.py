@@ -20,6 +20,15 @@ compare-before-write check against the extension's live state: every id must
 still be a `keep` right now, so a batch cannot silently overwrite a decision the
 user changed while the review was running.
 
+`--reasoned` is for the other workflow the page guard cannot serve: the user
+hands over a direct mod link or an author profile and calls skip. The page
+report is built from mod tiles on a listing, so a single mod page produces no
+report at all and the id can never satisfy `pages_today()`. This substitutes a
+provenance check: every id must already carry a `status: skip` entry in
+`skyrim-mod-assistant/records/skip-reasons.jsonl`, which is written only when
+the user actually called the skip. It is accepted for `skip` alone - it proves a
+skip was decided, and nothing else.
+
 Library use (apply-verdicts.py): `queue([(status, id), ...])` applies the same
 guards to a mixed batch in one write.
 """
@@ -30,6 +39,7 @@ SPOOL = os.path.join(os.environ.get('TEMP', '.'), 'nlc-relay')
 PENDING = os.path.join(SPOOL, 'decisions-pending.json')
 PAGE = os.path.join(SPOOL, 'page-latest.json')
 AUDIT = r'C:\Users\danjo\source\repos\skyrim-mod-assistant\audit'
+REASONS = os.path.join(os.path.dirname(AUDIT), 'records', 'skip-reasons.jsonl')
 
 
 def write_batch(pairs, titles):
@@ -80,7 +90,25 @@ def pages_today():
     return on_page
 
 
-def queue(pairs, keeps_pass=False):
+def reasoned_ids():
+    """{id} for every mod with a recorded skip reason - the user's own words."""
+    out = set()
+    if not os.path.exists(REASONS):
+        return out
+    for line in io.open(REASONS, encoding='utf-8'):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        if rec.get('status') == 'skip' and rec.get('modId'):
+            out.add(int(rec['modId']))
+    return out
+
+
+def queue(pairs, keeps_pass=False, reasoned=False):
     """Apply the guards and write one batch. pairs = [(status, id), ...]. Returns exit code."""
     pairs = [(s, int(i)) for s, i in pairs]
     bad = [s for s, _ in pairs if s not in VALID]
@@ -108,6 +136,34 @@ def queue(pairs, keeps_pass=False):
         titles = {i: api_title(i) for i in ids}
         return write_batch(pairs, titles)
 
+    if reasoned:
+        if any(s != 'skip' for s, _ in pairs):
+            print('--reasoned proves a skip was decided and nothing else; use it with skip only')
+            return 2
+        have = reasoned_ids()
+        missing = [i for i in ids if i not in have]
+        if missing:
+            print('no recorded skip reason - refusing the batch:')
+            for i in missing:
+                print(f'  {i} has no status:skip entry in {REASONS}')
+            print('record the reason first; that file is what makes a skip reversible')
+            return 1
+        # Already skipped is a no-op, not a failure: drop it and carry on rather
+        # than refusing a batch that is partly done.
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import curator_state
+        live = curator_state.status_map()
+        done = [i for i in ids if live.get(i) == 'skip']
+        if done:
+            print(f'already skip, dropped from the batch: {done}')
+            pairs = [(s, i) for s, i in pairs if i not in set(done)]
+            ids = [i for _, i in pairs]
+        if not pairs:
+            print('nothing left to queue')
+            return 0
+        titles = {i: api_title(i) for i in ids}
+        return write_batch(pairs, titles)
+
     on_page = pages_today()
     missing = [i for i in ids if i not in on_page]
     if missing:
@@ -125,8 +181,14 @@ def main():
     keeps_pass = '--keeps-pass' in argv
     if keeps_pass:
         argv.remove('--keeps-pass')
+    reasoned = '--reasoned' in argv
+    if reasoned:
+        argv.remove('--reasoned')
+    if keeps_pass and reasoned:
+        print('--keeps-pass and --reasoned are two different substitutes for the page guard; pick one')
+        return 2
     status, ids = sys.argv[1], [int(x) for x in argv]
-    return queue([(status, i) for i in ids], keeps_pass=keeps_pass)
+    return queue([(status, i) for i in ids], keeps_pass=keeps_pass, reasoned=reasoned)
 
 
 if __name__ == '__main__':

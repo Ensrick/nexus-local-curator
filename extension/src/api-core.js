@@ -24,10 +24,7 @@
   }
 
   function authorExclusions(state) {
-    return authorExclusionsFor([
-      ...(Array.isArray(state && state.blockedAuthors) ? state.blockedAuthors : []),
-      ...(Array.isArray(state && state.reviewedAuthors) ? state.reviewedAuthors : [])
-    ]);
+    return authorExclusionsFor(Array.isArray(state && state.blockedAuthors) ? state.blockedAuthors : []);
   }
 
   function addAuthorExclusions(filter, exclusions) {
@@ -69,9 +66,8 @@
     const modIds = excludedModIds(state, gameDomainName);
     if (modIds.length) baseFilter.modId = notEquals(modIds);
     const blocked = authorExclusionsFor(Array.isArray(state.blockedAuthors) ? state.blockedAuthors : []);
-    const reviewed = authorExclusionsFor(Array.isArray(state.reviewedAuthors) ? state.reviewedAuthors : []);
     const excludedOnlyFilter = addAuthorExclusions(baseFilter, blocked);
-    const filter = addAuthorExclusions(excludedOnlyFilter, reviewed);
+    const filter = excludedOnlyFilter;
 
     const sort = SORTS[input.sort] || SORTS.newest;
     const direction = String(input.sortDirection || "").toLocaleUpperCase();
@@ -96,7 +92,7 @@
   function buildStreamVariables(request) {
     return buildModsVariables({
       ...(request || {}),
-      state: { blockedAuthors: [], reviewedAuthors: [], modDecisions: [] }
+      state: { blockedAuthors: [], modDecisions: [] }
     });
   }
 

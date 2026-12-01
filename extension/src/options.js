@@ -6,19 +6,17 @@
   let recoverySnapshot = null;
   let recoveryEntry = null;
   let apiKeyConfigured = false;
-  const MANAGE_VIEWS = new Set(["skip", "hidden", "excluded", "keep", "trim", "maybe", "decisions", "all"]);
-  const STATUS_LABELS = { keep: "Keep", trim: "Trimmed", maybe: "Maybe", skip: "Skip" };
-  const STATUS_NOUNS = { skip: "skipped", trim: "trimmed" };
+  const MANAGE_VIEWS = new Set(["skip", "excluded", "keep", "decisions", "all"]);
+  const STATUS_LABELS = { keep: "Keep", skip: "Skip" };
+  const STATUS_NOUNS = { keep: "kept", skip: "skipped" };
 
   const elements = {
     summary: document.getElementById("summary"),
     authors: document.getElementById("authors-body"),
-    reviewedAuthors: document.getElementById("reviewed-authors-body"),
     mods: document.getElementById("mods-body"),
     manageView: document.getElementById("manage-view"),
     manageViewHelp: document.getElementById("manage-view-help"),
     excludedAuthorsSection: document.getElementById("excluded-authors-section"),
-    hiddenAuthorsSection: document.getElementById("hidden-authors-section"),
     modDecisionsSection: document.getElementById("mod-decisions-section"),
     status: document.getElementById("status"),
     showPageStatus: document.getElementById("show-page-status"),
@@ -87,28 +85,6 @@
     }
   }
 
-  function renderReviewedAuthors() {
-    elements.reviewedAuthors.replaceChildren();
-    const authors = [...state.reviewedAuthors].sort((a, b) => a.username.localeCompare(b.username));
-    if (!authors.length) {
-      const row = document.createElement("tr");
-      const td = cell("No reviewed authors yet. Use Reviewed author on a Nexus mod card.");
-      td.colSpan = 4;
-      td.className = "empty";
-      row.appendChild(td);
-      elements.reviewedAuthors.appendChild(row);
-      return;
-    }
-    for (const author of authors) {
-      const row = document.createElement("tr");
-      row.append(cell(author.username), cell(author.userId), cell(new Date(author.addedAt).toLocaleString()));
-      const actions = document.createElement("td");
-      actions.appendChild(removeButton("reviewed-author", Core.authorKey(author)));
-      row.appendChild(actions);
-      elements.reviewedAuthors.appendChild(row);
-    }
-  }
-
   function renderMods(selected) {
     elements.mods.replaceChildren();
     const decisions = [...state.modDecisions]
@@ -148,25 +124,22 @@
   }
 
   function renderMetadata() {
-    const counts = { keep: 0, trim: 0, maybe: 0, skip: 0 };
+    const counts = { keep: 0, skip: 0 };
     state.modDecisions.forEach(item => { counts[item.status] += 1; });
-    const selected = elements.manageView.value;
+    const selected = MANAGE_VIEWS.has(elements.manageView.value) ? elements.manageView.value : "skip";
+    if (elements.manageView.value !== selected) elements.manageView.value = selected;
     const showAll = selected === "all";
     const showExcluded = showAll || selected === "excluded";
-    const showHidden = showAll || selected === "hidden";
-    const showMods = showAll || (!showExcluded && !showHidden);
+    const showMods = showAll || !showExcluded;
     const optionLabels = {
       skip: `Skipped mods (${counts.skip.toLocaleString()})`,
-      hidden: `Hidden authors (${state.reviewedAuthors.length.toLocaleString()})`,
       excluded: `Excluded authors / blocked (${state.blockedAuthors.length.toLocaleString()})`,
       keep: `Kept mods (${counts.keep.toLocaleString()})`,
-      trim: `Trimmed mods (${counts.trim.toLocaleString()})`,
-      maybe: `Maybe mods (${counts.maybe.toLocaleString()})`,
       decisions: `All mod decisions (${state.modDecisions.length.toLocaleString()})`,
       all: "All lists"
     };
     for (const option of elements.manageView.options) option.textContent = optionLabels[option.value];
-    elements.summary.textContent = `${state.blockedAuthors.length} excluded · ${state.reviewedAuthors.length} reviewed · ${counts.keep} keep · ${counts.trim} trim · ${counts.maybe} maybe · ${counts.skip} skip`;
+    elements.summary.textContent = `${state.blockedAuthors.length} excluded · ${counts.keep} keep · ${counts.skip} skip`;
     elements.showPageStatus.checked = state.settings.showPageStatus;
     elements.restoreSnapshot.disabled = !recoveryEntry && (!recoverySnapshot || !recoverySnapshot.state);
     elements.apiKeyStatus.textContent = apiKeyConfigured ? "API key configured" : "API key not configured";
@@ -174,39 +147,29 @@
     elements.openCatalog.disabled = !apiKeyConfigured;
     elements.clearApiKey.disabled = !apiKeyConfigured;
     elements.excludedAuthorsSection.hidden = !showExcluded;
-    elements.hiddenAuthorsSection.hidden = !showHidden;
     elements.modDecisionsSection.hidden = !showMods;
     elements.manageViewHelp.textContent = showAll
       ? "Showing every saved list."
       : selected === "excluded"
       ? `${state.blockedAuthors.length.toLocaleString()} blocked / excluded authors.`
-      : selected === "hidden"
-        ? `${state.reviewedAuthors.length.toLocaleString()} hidden authors whose catalogues were reviewed.`
-        : selected === "decisions"
+      : selected === "decisions"
           ? `${state.modDecisions.length.toLocaleString()} saved mod decisions.`
           : `${counts[selected].toLocaleString()} ${STATUS_NOUNS[selected] || selected} mods.`;
 
-    return { selected, showAll, showExcluded, showHidden };
+    return { selected, showAll, showExcluded };
   }
 
   function render() {
-    const { selected, showAll, showExcluded, showHidden } = renderMetadata();
+    const { selected, showAll, showExcluded } = renderMetadata();
 
     if (showAll) {
       renderAuthors();
-      renderReviewedAuthors();
       renderMods("decisions");
     } else if (showExcluded) {
       renderAuthors();
-      elements.reviewedAuthors.replaceChildren();
-      elements.mods.replaceChildren();
-    } else if (showHidden) {
-      elements.authors.replaceChildren();
-      renderReviewedAuthors();
       elements.mods.replaceChildren();
     } else {
       elements.authors.replaceChildren();
-      elements.reviewedAuthors.replaceChildren();
       renderMods(selected);
     }
   }
@@ -224,17 +187,13 @@
   document.getElementById("add-author-form").addEventListener("submit", async event => {
     event.preventDefault();
     const input = document.getElementById("author-name");
+    if (Core.authorHasKeptMod(state, { username: input.value })) {
+      setStatus("That author cannot be excluded because one of their mods is kept.", true);
+      return;
+    }
     await persist(Core.blockAuthor(state, { username: input.value }, "manual"));
     input.value = "";
     setStatus("Author excluded.");
-  });
-
-  document.getElementById("add-reviewed-author-form").addEventListener("submit", async event => {
-    event.preventDefault();
-    const input = document.getElementById("reviewed-author-name");
-    await persist(Core.reviewAuthor(state, { username: input.value }, "manual"));
-    input.value = "";
-    setStatus("Author added to the reviewed list.");
   });
 
   document.addEventListener("click", async event => {
@@ -244,21 +203,17 @@
     const entryKey = button.dataset.removeKey;
     const source = entryType === "author"
       ? state.blockedAuthors
-      : entryType === "reviewed-author"
-        ? state.reviewedAuthors
-        : state.modDecisions;
+      : state.modDecisions;
     const entry = source.find(item => entryType === "mod" ? item.key === entryKey : Core.authorKey(item) === entryKey);
     if (!entry) return;
 
     if (entryType === "author") state = { ...state, blockedAuthors: source.filter(item => Core.authorKey(item) !== entryKey) };
-    else if (entryType === "reviewed-author") state = { ...state, reviewedAuthors: source.filter(item => Core.authorKey(item) !== entryKey) };
     else state = { ...state, modDecisions: source.filter(item => item.key !== entryKey) };
 
     recoveryEntry = { createdAt: new Date().toISOString(), entryType, operation: "restore", entry };
     recoverySnapshot = null;
     button.closest("tr").remove();
     if (entryType === "author" && !elements.authors.children.length) renderAuthors();
-    if (entryType === "reviewed-author" && !elements.reviewedAuthors.children.length) renderReviewedAuthors();
     if (entryType === "mod" && !elements.mods.children.length) renderMods(elements.manageView.value);
     renderMetadata();
     setStatus("Entry removed.");
@@ -304,7 +259,7 @@
     await browser.storage.local.remove("nexusApiKey");
     apiKeyConfigured = false;
     render();
-    setStatus("API key forgotten. Your Exclude, Hide, and mod lists were not changed.");
+    setStatus("API key forgotten. Your excluded authors and Keep/Skip decisions were not changed.");
   });
 
   elements.openCatalog.addEventListener("click", () => browser.runtime.sendMessage({ type: "open-catalog" }));
@@ -321,7 +276,7 @@
 
   document.getElementById("export-public-blocklist").addEventListener("click", () => {
     download("nexus-local-curator-community-blocklist.csv", Core.publicBlocklistCsv(state), "text/csv;charset=utf-8");
-    setStatus(`Exported ${state.blockedAuthors.length} excluded authors. Hidden authors, mod decisions, recovery data, and the API key were not included.`);
+    setStatus(`Exported ${state.blockedAuthors.length} excluded authors. Mod decisions, recovery data, and the API key were not included.`);
   });
 
   document.getElementById("export-diagnostics").addEventListener("click", async () => {
@@ -345,14 +300,11 @@
       if (!confirm(`${action.operation === "restore" ? "Restore" : "Remove"} the last changed entry?`)) return;
       const source = action.entryType === "author"
         ? state.blockedAuthors
-        : action.entryType === "reviewed-author"
-          ? state.reviewedAuthors
-          : state.modDecisions;
+        : state.modDecisions;
       const key = action.entryType === "mod" ? action.entry.key : Core.authorKey(action.entry);
       const without = source.filter(item => (action.entryType === "mod" ? item.key : Core.authorKey(item)) !== key);
       const next = action.operation === "restore" ? [...without, action.entry] : without;
       if (action.entryType === "author") state = { ...state, blockedAuthors: next };
-      else if (action.entryType === "reviewed-author") state = { ...state, reviewedAuthors: next };
       else state = { ...state, modDecisions: next };
       recoveryEntry = { ...action, createdAt: new Date().toISOString(), operation: action.operation === "restore" ? "remove" : "restore" };
       render();
@@ -392,7 +344,9 @@
   browser.storage.local.get(null).then(items => {
     apiKeyConfigured = Boolean(String(items.nexusApiKey || "").trim());
     recoverySnapshot = items.recoverySnapshot && items.recoverySnapshot.state ? items.recoverySnapshot : null;
-    recoveryEntry = items.recoveryEntry && items.recoveryEntry.entry ? items.recoveryEntry : null;
+    recoveryEntry = items.recoveryEntry && items.recoveryEntry.entry && items.recoveryEntry.entryType !== "reviewed-author"
+      ? items.recoveryEntry
+      : null;
     state = Core.stateFromStorage(items);
     if (MANAGE_VIEWS.has(items.manageView)) elements.manageView.value = items.manageView;
     const journalKeys = Object.keys(items).filter(key =>
@@ -402,11 +356,19 @@
     const migrationSnapshot = migrationNeeded
       ? { createdAt: new Date().toISOString(), state: Core.normaliseState(items) }
       : recoverySnapshot;
+    const retiredHiddenAuthorsBackup = !items.retiredHiddenAuthorsBackup && Array.isArray(items.reviewedAuthors) && items.reviewedAuthors.length
+      ? { retiredAt: new Date().toISOString(), authors: items.reviewedAuthors }
+      : items.retiredHiddenAuthorsBackup;
     if (migrationNeeded) recoverySnapshot = migrationSnapshot;
-    return browser.storage.local.set({ ...state, ...(migrationSnapshot ? { recoverySnapshot: migrationSnapshot } : {}) })
+    return browser.storage.local.set({
+      ...state,
+      ...(migrationSnapshot ? { recoverySnapshot: migrationSnapshot } : {}),
+      ...(retiredHiddenAuthorsBackup ? { retiredHiddenAuthorsBackup } : {})
+    })
       .then(() => browser.storage.local.remove
         ? browser.storage.local.remove([
             ...journalKeys,
+            ...(items.recoveryEntry && items.recoveryEntry.entryType === "reviewed-author" ? ["recoveryEntry"] : []),
             ...(Object.prototype.hasOwnProperty.call(items, "blockedMods") ? ["blockedMods"] : [])
           ])
         : undefined);

@@ -70,11 +70,14 @@ test("content script hides blocked authors, reflows cards, and adds live control
   assert.equal(tiles[1].classList.contains("nlc-hidden"), false);
   assert.equal(tiles[1].querySelector('[data-e2eid="user-link"]').hostname, "www.nexusmods.com");
   assert.equal(tiles[1].querySelector('[data-e2eid="user-link"]').pathname, "/profile/Bob/mods");
+  assert.equal(dom.window.NexusCuratorCore.readModTile(tiles[1]).title, "Mod 2");
   assert.equal(new URL(tiles[1].querySelector('[data-e2eid="user-link"]').href).searchParams.get("gameId"), "1704");
-  assert.equal(tiles[1].querySelectorAll(".nlc-controls button").length, 5);
+  assert.equal(tiles[1].querySelectorAll(".nlc-controls button").length, 3);
   assert.match(dom.window.document.querySelector(".nlc-result-summary").textContent, /2 loaded · 1 hidden locally/);
-  assert.match(dom.window.document.querySelector("#nlc-page-status").textContent, /1 shown · 0 hidden authors · 1 excluded authors/);
+  assert.match(dom.window.document.querySelector("#nlc-page-status").textContent, /1 shown · 1 excluded authors/);
+  assert.equal(dom.window.document.querySelector('[data-nlc-action="toggle-kept"]').textContent, "Show Kept");
   assert.equal(dom.window.document.querySelector('[data-nlc-action="toggle-skipped"]').textContent, "Show Skipped");
+  assert.equal(dom.window.document.querySelector('[data-nlc-action="relay-review"]').textContent, "Export mods");
 
   const blockBob = tiles[1].querySelector('[data-nlc-action="block-author"]');
   blockBob.click();
@@ -84,7 +87,7 @@ test("content script hides blocked authors, reflows cards, and adds live control
 
 });
 
-test("hides cards from explicitly reviewed authors while leaving other authors visible", async () => {
+test("retires the old hidden-author list so those authors become visible again", async () => {
   const dom = new JSDOM(`<!doctype html><body>
     <div data-e2eid="result-count">2 results</div>
     <div class="mods-grid">${tile(10, "Alice", 10)}${tile(11, "Bob", 20)}</div>
@@ -117,13 +120,13 @@ test("hides cards from explicitly reviewed authors while leaving other authors v
   await new Promise(resolve => setTimeout(resolve, 140));
 
   const tiles = dom.window.document.querySelectorAll('[data-e2eid="mod-tile"]');
-  assert.equal(tiles[0].classList.contains("nlc-hidden"), true);
+  assert.equal(tiles[0].classList.contains("nlc-hidden"), false);
   assert.equal(tiles[1].classList.contains("nlc-hidden"), false);
-  assert.match(dom.window.document.querySelector("#nlc-page-status").textContent, /1 hidden authors/);
+  assert.doesNotMatch(dom.window.document.querySelector("#nlc-page-status").textContent, /hidden authors/);
   dom.window.close();
 });
 
-test("author catalogues ignore author-level filters but still hide individually skipped mods", async t => {
+test("author catalogues ignore Exclude but still hide individual Keep and Skip decisions", async t => {
   const dom = new JSDOM(`<!doctype html><body>
     <div class="mods-grid">${tile(10, "BlockedAuthor", 10)}${tile(11, "BlockedAuthor", 10)}</div>
   </body>`, {
@@ -179,17 +182,12 @@ test("author catalogues ignore author-level filters but still hide individually 
   await new Promise(resolve => setTimeout(resolve, 100));
   assert.equal(tiles[0].querySelector(".nlc-block-author").textContent, "Exclude");
 
-  tiles[0].querySelector('[data-nlc-action="review-author"]').click();
-  await new Promise(resolve => setTimeout(resolve, 100));
-  assert.equal(tiles[0].classList.contains("nlc-hidden"), false);
-  assert.equal(tiles[0].querySelector(".nlc-review-author").textContent, "Unhide");
-
-  tiles[0].querySelector('[data-nlc-action="unreview-author"]').click();
-  await new Promise(resolve => setTimeout(resolve, 100));
-  assert.equal(tiles[0].querySelector(".nlc-review-author").textContent, "Hide");
-
   tiles[0].querySelector('[data-nlc-action="keep"]').click();
   await new Promise(resolve => setTimeout(resolve, 320));
+  assert.equal(tiles[0].classList.contains("nlc-hidden"), true);
+  dom.window.document.querySelector('[data-nlc-action="toggle-kept"]').click();
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(tiles[0].classList.contains("nlc-hidden"), false);
   const unkeep = tiles[0].querySelector('[data-nlc-action="unkeep"]');
   assert.equal(unkeep.textContent, "Unkeep");
   unkeep.click();
@@ -197,7 +195,7 @@ test("author catalogues ignore author-level filters but still hide individually 
   assert.equal(tiles[0].querySelector('[data-nlc-action="keep"]').textContent, "Keep");
 });
 
-test("Trim keeps a mod visible, toggles like Keep, and is counted separately", async t => {
+test("Keep and Skip are hidden independently and legacy Trim behaves as Keep", async t => {
   const dom = new JSDOM(`<!doctype html><body>
     <div data-e2eid="result-count">3 results</div>
     <div class="mods-grid">${tile(20, "Alice", 10)}${tile(21, "Bob", 20)}${tile(22, "Carol", 30)}</div>
@@ -240,31 +238,88 @@ test("Trim keeps a mod visible, toggles like Keep, and is counted separately", a
   await new Promise(resolve => setTimeout(resolve, 150));
 
   const tiles = dom.window.document.querySelectorAll('[data-e2eid="mod-tile"]');
-  assert.equal(tiles[1].classList.contains("nlc-hidden"), false, "a trimmed mod stays visible like a kept mod");
+  assert.equal(tiles[1].classList.contains("nlc-hidden"), true, "a legacy Trim migrates to hidden Keep");
   assert.equal(tiles[2].classList.contains("nlc-hidden"), true, "a skipped mod stays hidden");
-  assert.match(dom.window.document.querySelector("#nlc-page-status").textContent, /1 trimmed/);
+  assert.match(dom.window.document.querySelector("#nlc-page-status").textContent, /1 kept mods · 1 skipped mods/);
 
   const actions = Array.from(tiles[0].querySelectorAll(".nlc-controls button"))
     .map(button => button.dataset.nlcAction);
-  assert.deepEqual(actions.slice(0, 3), ["keep", "trim", "skip"]);
+  assert.deepEqual(actions, ["keep", "skip", "block-author"]);
+  assert.equal(tiles[0].querySelector('[data-nlc-action="trim"]'), null);
 
-  assert.equal(tiles[1].querySelector('[data-nlc-action="untrim"]').textContent, "Untrim");
-  assert.equal(tiles[1].querySelector('[data-nlc-action="untrim"]').getAttribute("aria-pressed"), "true");
+  dom.window.document.querySelector('[data-nlc-action="toggle-kept"]').click();
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(tiles[1].classList.contains("nlc-hidden"), false);
+  assert.equal(tiles[1].querySelector('[data-nlc-action="unkeep"]').textContent, "Unkeep");
 
-  tiles[0].querySelector('[data-nlc-action="trim"]').click();
+  tiles[0].querySelector('[data-nlc-action="keep"]').click();
   await new Promise(resolve => setTimeout(resolve, 320));
-  const untrim = tiles[0].querySelector('[data-nlc-action="untrim"]');
-  assert.equal(untrim.textContent, "Untrim");
-  assert.equal(persisted.at(-1).value.mod.status, "trim");
-  assert.match(dom.window.document.querySelector("#nlc-page-status").textContent, /2 trimmed/);
+  assert.equal(tiles[0].querySelector('[data-nlc-action="unkeep"]').textContent, "Unkeep");
+  assert.equal(persisted.at(-1).value.mod.status, "keep");
+  assert.match(dom.window.document.querySelector("#nlc-page-status").textContent, /2 kept mods/);
 
-  untrim.click();
+  tiles[1].querySelector('[data-nlc-action="unkeep"]').click();
   await new Promise(resolve => setTimeout(resolve, 320));
-  assert.equal(tiles[0].querySelector('[data-nlc-action="trim"]').textContent, "Trim");
+  assert.equal(tiles[1].querySelector('[data-nlc-action="keep"]').textContent, "Keep");
   assert.equal(persisted.at(-1).value.status, "unreviewed");
+
+  dom.window.document.querySelector('[data-nlc-action="toggle-kept"]').click();
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(tiles[0].classList.contains("nlc-hidden"), true);
+  assert.equal(tiles[1].classList.contains("nlc-hidden"), false, "cleared decisions remain visible");
 });
 
-test("adds Blocked, Hidden, and Good statuses to the Tracking Centre author table", async t => {
+test("a kept mod protects every card by its author from Exclude", async t => {
+  const dom = new JSDOM(`<!doctype html><body>
+    <div data-e2eid="result-count">2 results</div>
+    <div class="mods-grid">${tile(30, "ProtectedAuthor", 300)}${tile(31, "ProtectedAuthor", 300)}</div>
+  </body>`, {
+    url: "https://www.nexusmods.com/games/skyrimspecialedition/mods",
+    runScripts: "outside-only"
+  });
+  t.after(() => dom.window.close());
+
+  const stored = {
+    schemaVersion: 6,
+    blockedAuthors: [{ username: "ProtectedAuthor", userId: "300" }],
+    reviewedAuthors: [],
+    modDecisions: [{
+      game: "skyrimspecialedition",
+      modId: "30",
+      title: "Mod 30",
+      author: "ProtectedAuthor",
+      authorUserId: "300",
+      status: "keep"
+    }],
+    settings: { showPageStatus: true }
+  };
+  dom.window.browser = {
+    storage: {
+      local: {
+        get: async () => structuredClone(stored),
+        set: async value => Object.assign(stored, structuredClone(value)),
+        clear: async () => {}
+      },
+      onChanged: { addListener: () => {} }
+    },
+    runtime: { sendMessage: async () => ({ ok: true }) }
+  };
+
+  dom.window.eval(sharedSource);
+  dom.window.eval(contentSource);
+  await new Promise(resolve => setTimeout(resolve, 160));
+
+  const tiles = dom.window.document.querySelectorAll('[data-e2eid="mod-tile"]');
+  assert.equal(tiles[0].classList.contains("nlc-hidden"), true, "the kept mod stays hidden by default");
+  assert.equal(tiles[1].classList.contains("nlc-hidden"), false, "other mods by that author remain reviewable");
+  const protectedControl = tiles[1].querySelector(".nlc-block-author");
+  assert.equal(protectedControl.textContent, "Kept author");
+  assert.equal(protectedControl.disabled, true);
+  assert.equal(protectedControl.hasAttribute("data-nlc-action"), false);
+  assert.equal(dom.window.NexusCuratorCore.stateFromStorage(stored).blockedAuthors.length, 0);
+});
+
+test("adds Blocked or Good statuses to the Tracking Centre author table", async t => {
   const dom = new JSDOM(`<!doctype html><body>
     <table id="tracked-mods">
       <thead><tr><th>Mod</th><th>Author</th><th>Updated</th></tr></thead>
@@ -306,7 +361,7 @@ test("adds Blocked, Hidden, and Good statuses to the Tracking Centre author tabl
   assert.equal(dom.window.document.querySelector("thead th:last-child").textContent, "Local status");
   assert.deepEqual(
     Array.from(dom.window.document.querySelectorAll("tbody [data-nlc-tracking-status]")).map(cell => cell.textContent),
-    ["Blocked", "Hidden", "Good"]
+    ["Blocked", "Good", "Good"]
   );
   assert.equal(
     dom.window.document.querySelector('tbody a[href*="/profile/BlockedAuthor"]').pathname,
@@ -532,10 +587,10 @@ test("compacts an empty filtered Nexus page into API survivors with visibility c
   assert.equal(dom.window.document.querySelector('[data-e2eid="mod-tile"]:not([data-nlc-api-tile])').classList.contains("nlc-native-suppressed"), true);
   assert.match(dom.window.document.querySelector(".nlc-result-summary").textContent, /163 source mods · Batch 1 · source page 1 of 3/);
   assert.equal(dom.window.document.querySelector(".nlc-api-pagination strong").textContent, "Batch 1 · source page 1 of 3");
-  assert.match(dom.window.document.querySelector(".nlc-api-header").textContent, /1 unreviewed mods in this batch/);
+  assert.match(dom.window.document.querySelector(".nlc-api-header").textContent, /1 undecided mods in this batch/);
   assert.equal(dom.window.document.querySelector('label[for="czech-filter"] span:last-child').classList.contains("nlc-facet-count-suppressed"), true);
-  assert.match(dom.window.document.querySelector("#nlc-page-status").textContent, /0 hidden authors · 1 excluded authors/);
-  assert.equal(dom.window.document.querySelector('[data-nlc-action="toggle-hidden"]').textContent, "Show Hidden");
+  assert.match(dom.window.document.querySelector("#nlc-page-status").textContent, /1 excluded authors/);
+  assert.equal(dom.window.document.querySelector('[data-nlc-action="toggle-kept"]').textContent, "Show Kept");
   assert.equal(dom.window.document.querySelector('[data-nlc-action="toggle-blocked"]').textContent, "Show Blocked");
 
   dom.window.document.getElementById("czech-filter").setAttribute("aria-checked", "false");

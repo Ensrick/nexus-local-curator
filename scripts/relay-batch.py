@@ -245,7 +245,7 @@ def main():
     reported = parse_iso(page.get('reportedAt'))
     age_min = (now - reported).total_seconds() / 60 if reported else None
 
-    w('# Ask Claude batch')
+    w('# Nexus mod batch')
     w('')
     h = relay_health()
     if h:

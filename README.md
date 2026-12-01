@@ -1,31 +1,42 @@
 # Nexus Local Curator
 
-Nexus Local Curator is a Firefox-first WebExtension for maintaining an effectively unlimited local author filter, a per-mod shortlist, and an optional API-powered catalogue of unreviewed mods.
+Nexus Local Curator is a Firefox-first WebExtension for maintaining an effectively unlimited excluded-author filter, per-mod Keep/Skip decisions, and an optional API-powered catalogue of undecided mods.
+
+For the active Skyrim workflow, **Keep means installed (enabled or disabled) in the
+current MO2 profile**, **Skip means explicitly rejected**, and an undecided,
+deferred, or merely recommended mod has no decision. Clearing Keep returns a
+mod to that undecided state; it does not Skip it.
 
 Normal Nexus-page filtering does not require an API key. The review stream uses a personal Nexus API key stored only in Firefox, requests ordinary Nexus source pages one at a time, filters them locally, and remembers the exact source position for each filter/sort combination.
 
 ## Features
 
-- State-aware **Exclude/Include**, **Hide/Unhide**, **Keep/Unkeep**, and **Trim/Untrim** toggles directly on Nexus mod cards.
+- Version0.16.1 adds the assistant's local-file/refresh author-exclusion bridge. Write approved authors with `scripts/queue-author-decisions.py`, refresh Nexus, and verify browser acknowledgement/readback. See [the exact protocol](scripts/RELAY.md). Older installed versions require one signed extension update, not a Firefox restart. No private lists are bundled in the extension.
+
+- State-aware **Exclude/Include**, **Keep/Unkeep**, and **Skip/Unskip** toggles directly on Nexus mod cards.
 - Stable matching by Nexus user ID when the page exposes it, with a case-insensitive username fallback.
-- Per-mod **Keep** shortlist, **Trim** shortlist for mods worth keeping only in part, and **Skip** decisions. Older **Maybe** decisions remain preserved and manageable.
-- Two separate author filters: **Reviewed authors** for catalogs you have already checked and **Excluded authors** for creators you want nothing from.
+- Per-mod **Keep** and **Skip** decisions are hidden from ordinary browsing once decided.
+- **Show Kept** and **Show Skipped** reveal either decision list independently without changing it.
+- Keeping any mod protects its author from **Exclude**; existing Keep/Exclude conflicts are repaired automatically.
+- One author filter: **Excluded authors** for creators you want nothing from. The retired Hidden-author list no longer suppresses new uploads.
+- Automatic schema migration maps old **Trim** and **Maybe** decisions to **Keep** and keeps a local archival copy of the retired Hidden-author list.
 - Immediate filtering of current and dynamically loaded cards.
 - A persistent, lightweight review stream that never sends the full author blacklist to Nexus.
 - Every filter or category visit checks page 1 for newly uploaded mods; **Resume backlog** returns to the saved older-work checkpoint.
 - Recent **Previous** batch history is saved with each backlog checkpoint and survives Firefox restarts.
 - Completely filtered source pages are skipped in bounded groups of at most fifty; an empty group pauses with its checked page range and a resumable cursor instead of chaining indefinitely.
 - Requests remain one-at-a-time, stop at the first nonempty result, and never prefetch.
-- Exclude and Hide use constant-time in-memory indexes, stable card controls, and batched background storage writes to keep clicks responsive with thousands of saved authors.
+- Exclude uses a constant-time in-memory index, stable card controls, and batched background storage writes to keep clicks responsive with thousands of saved authors.
 - Raw Nexus language/category suffixes are hidden because they do not reflect local author decisions.
-- Temporary **Show Hidden**, **Show Blocked**, and **Show Skipped** controls that never alter saved decisions.
+- Temporary **Show Kept**, **Show Blocked**, and **Show Skipped** controls that never alter saved decisions.
 - A prominent **Show skipped mods** view in **Manage**, with direct links and removal controls for correcting skips.
-- A count-labelled **Manage saved lists** menu for viewing skipped/kept/trimmed mods, hidden authors, excluded authors, or every list without rendering thousands of unrelated rows.
+- A count-labelled **Manage saved lists** menu for viewing skipped mods, kept mods, excluded authors, or every list without rendering thousands of unrelated rows.
 - Automatic Nexus-tab recovery after an extension update, with a short background-message retry before reloading an orphaned tab.
-- A read-only **Local status** column on the Nexus Tracking Centre showing **Blocked**, **Hidden**, or **Good** for each mod author.
-- Author profile catalogues remain visible even for excluded or hidden authors; only individually skipped mods are removed there.
+- A read-only **Local status** column on the Nexus Tracking Centre showing **Blocked** or **Good** for each mod author.
+- **Export mods** writes the current visible listing to `exports/latest-page.json`, overwriting it on every click for any assistant to read. It does not prompt an AI.
+- Author profile catalogues remain visible for excluded authors, while individually kept and skipped mods obey their respective Show controls.
 - Normal grid reflow with no empty card-sized gaps.
-- Separate counts for hidden authors/mods, excluded authors/mods, skipped mods, kept candidates, and trimmed candidates.
+- Separate counts for excluded authors, skipped mods, and kept mods.
 - CSV export/import for long-lived curation data.
 - JSON full backup.
 - Automatic last-change recovery snapshot with one-click restoration.

@@ -6,10 +6,10 @@
   const TILE_SELECTOR = '[data-e2eid="mod-tile"]';
   let state = Core.defaultState();
   let blockedAuthorIndex = Core.createAuthorIndex(state.blockedAuthors);
-  let reviewedAuthorIndex = Core.createAuthorIndex(state.reviewedAuthors);
+  let keptAuthorIndex = Core.createKeptAuthorIndex(state);
   let scheduled = null;
   let applying = false;
-  let showHidden = false;
+  let showKept = false;
   let showBlocked = false;
   let showSkipped = false;
   let curatedLoading = false;
@@ -93,15 +93,15 @@
 
   function rebuildAuthorIndexes() {
     blockedAuthorIndex = Core.createAuthorIndex(state.blockedAuthors);
-    reviewedAuthorIndex = Core.createAuthorIndex(state.reviewedAuthors);
+    keptAuthorIndex = Core.createKeptAuthorIndex(state);
   }
 
   function isAuthorBlocked(author) {
     return Core.authorIndexHas(blockedAuthorIndex, author);
   }
 
-  function isAuthorReviewed(author) {
-    return Core.authorIndexHas(reviewedAuthorIndex, author);
+  function isAuthorProtected(author) {
+    return Core.authorIndexHas(keptAuthorIndex, author);
   }
 
   async function loadState() {
@@ -112,7 +112,10 @@
     rebuildAuthorIndexes();
     if (stored.schemaVersion !== Core.SCHEMA_VERSION || Object.prototype.hasOwnProperty.call(stored, "blockedMods")) {
       await saveRecoverySnapshot(Core.normaliseState(stored));
-      await browser.storage.local.set(state);
+      const retiredHiddenAuthorsBackup = !stored.retiredHiddenAuthorsBackup && Array.isArray(stored.reviewedAuthors) && stored.reviewedAuthors.length
+        ? { retiredAt: new Date().toISOString(), authors: stored.reviewedAuthors }
+        : stored.retiredHiddenAuthorsBackup;
+      await browser.storage.local.set({ ...state, ...(retiredHiddenAuthorsBackup ? { retiredHiddenAuthorsBackup } : {}) });
       if (Object.prototype.hasOwnProperty.call(stored, "blockedMods") && browser.storage.local.remove) {
         await browser.storage.local.remove("blockedMods");
       }
@@ -189,21 +192,16 @@
       sourceUrl: String(author && (author.profileUrl || author.sourceUrl) || location.href)
     };
     if (status === "included") {
-      for (const [list, index] of [[state.blockedAuthors, blockedAuthorIndex], [state.reviewedAuthors, reviewedAuthorIndex]]) {
-        for (let position = list.length - 1; position >= 0; position -= 1) {
-          if (!Core.authorsMatch(list[position], item)) continue;
-          setAuthorIndexValue(index, list[position], false);
-          list.splice(position, 1);
-        }
+      for (let position = state.blockedAuthors.length - 1; position >= 0; position -= 1) {
+        if (!Core.authorsMatch(state.blockedAuthors[position], item)) continue;
+        setAuthorIndexValue(blockedAuthorIndex, state.blockedAuthors[position], false);
+        state.blockedAuthors.splice(position, 1);
       }
       curatedRefreshNotBefore = Date.now() + 8000;
       return item;
     }
-    const blocking = status === "blocked";
-    const target = blocking ? state.blockedAuthors : state.reviewedAuthors;
-    const other = blocking ? state.reviewedAuthors : state.blockedAuthors;
-    const targetIndex = blocking ? blockedAuthorIndex : reviewedAuthorIndex;
-    const otherIndex = blocking ? reviewedAuthorIndex : blockedAuthorIndex;
+    const target = state.blockedAuthors;
+    const targetIndex = blockedAuthorIndex;
     let storedItem = item;
     if (Core.authorIndexHas(targetIndex, item)) {
       const existing = target.find(value => Core.authorsMatch(value, item));
@@ -213,13 +211,6 @@
       }
     } else target.push(item);
     setAuthorIndexValue(targetIndex, item, true);
-    if (Core.authorIndexHas(otherIndex, item)) {
-      for (let index = other.length - 1; index >= 0; index -= 1) {
-        if (!Core.authorsMatch(other[index], item)) continue;
-        setAuthorIndexValue(otherIndex, other[index], false);
-        other.splice(index, 1);
-      }
-    }
     curatedRefreshNotBefore = Date.now() + 8000;
     return storedItem;
   }
@@ -236,7 +227,7 @@
 
   function ensureControls(tile, mod, decision) {
     const blocked = isAuthorBlocked(mod.author);
-    const hidden = isAuthorReviewed(mod.author);
+    const protectedByKeep = isAuthorProtected(mod.author);
     let controls = tile.querySelector(":scope > .nlc-controls");
     if (!controls) {
       controls = document.createElement("div");
@@ -244,38 +235,23 @@
       controls.dataset.nlcOwned = "true";
       if (tile.lastElementChild) tile.lastElementChild.dataset.nlcPreviousBottom = "true";
       tile.appendChild(controls);
-      const keep = createButton("Keep", "keep", decision && decision.status === "keep", "Keep this mod as a candidate");
+      const keep = createButton("Keep", "keep", decision && decision.status === "keep", "Mark this mod as installed and enabled");
       keep.classList.add("nlc-keep-mod");
-      const trim = createButton("Trim", "trim", decision && decision.status === "trim", "Keep only part of this mod; it needs trimming later");
-      trim.classList.add("nlc-trim-mod");
       const skip = createButton("Skip", "skip", decision && decision.status === "skip", "Hide this individual mod");
       skip.classList.add("nlc-skip-mod");
-      const review = createButton("", "", false);
-      review.classList.add("nlc-review-author");
       const block = createButton("", "", false);
       block.classList.add("nlc-block-author");
-      controls.append(keep, trim, skip, review, block);
+      controls.append(keep, skip, block);
     }
     const keep = controls.querySelector(".nlc-keep-mod");
-    const trim = controls.querySelector(".nlc-trim-mod");
     const skip = controls.querySelector(".nlc-skip-mod");
-    const review = controls.querySelector(".nlc-review-author");
     const block = controls.querySelector(".nlc-block-author");
     if (keep) {
       const kept = decision && decision.status === "keep";
       keep.textContent = kept ? "Unkeep" : "Keep";
       keep.dataset.nlcAction = kept ? "unkeep" : "keep";
       keep.setAttribute("aria-pressed", kept ? "true" : "false");
-      keep.title = kept ? "Remove this mod from your Keep shortlist" : "Keep this mod as a candidate";
-    }
-    if (trim) {
-      const trimmed = decision && decision.status === "trim";
-      trim.textContent = trimmed ? "Untrim" : "Trim";
-      trim.dataset.nlcAction = trimmed ? "untrim" : "trim";
-      trim.setAttribute("aria-pressed", trimmed ? "true" : "false");
-      trim.title = trimmed
-        ? "Remove this mod from your Trim shortlist"
-        : "Keep only part of this mod; it needs trimming later";
+      keep.title = kept ? "Clear Keep and return this mod to undecided" : "Mark this mod as installed and enabled";
     }
     if (skip) {
       const skipped = decision && decision.status === "skip";
@@ -284,23 +260,17 @@
       skip.setAttribute("aria-pressed", skipped ? "true" : "false");
       skip.title = skipped ? "Remove this mod from the skipped list" : "Hide this individual mod";
     }
-    if (review) {
-      review.disabled = false;
-      review.textContent = hidden ? "Unhide" : "Hide";
-      review.dataset.nlcAction = hidden ? "unreview-author" : "review-author";
-      review.setAttribute("aria-pressed", hidden ? "true" : "false");
-      review.title = hidden
-        ? `Remove ${mod.author.username || "this author"} from the hidden-author list`
-        : `Hide ${mod.author.username || "this reviewed author"} from discovery listings`;
-    }
     if (block) {
-      block.disabled = false;
-      block.textContent = blocked ? "Include" : "Exclude";
-      block.dataset.nlcAction = blocked ? "unblock-author" : "block-author";
+      block.disabled = protectedByKeep;
+      block.textContent = protectedByKeep ? "Kept author" : (blocked ? "Include" : "Exclude");
+      if (protectedByKeep) delete block.dataset.nlcAction;
+      else block.dataset.nlcAction = blocked ? "unblock-author" : "block-author";
       block.setAttribute("aria-pressed", blocked ? "true" : "false");
-      block.title = blocked
-        ? `Remove ${mod.author.username || "this author"} from the excluded-author list`
-        : `Exclude ${mod.author.username || "this author"} because you want none of their mods`;
+      block.title = protectedByKeep
+        ? `Exclude is unavailable because you kept a mod by ${mod.author.username || "this author"}`
+        : blocked
+          ? `Remove ${mod.author.username || "this author"} from the excluded-author list`
+          : `Exclude ${mod.author.username || "this author"} because you want none of their mods`;
     }
   }
 
@@ -343,19 +313,19 @@
       text.className = "nlc-status-text";
       badge.append(
         text,
-        statusButton("Show Hidden", "toggle-hidden"),
+        statusButton("Show Kept", "toggle-kept"),
         statusButton("Show Blocked", "toggle-blocked"),
         statusButton("Show Skipped", "toggle-skipped"),
-        statusButton("Ask Claude", "relay-review"),
+        statusButton("Export mods", "relay-review"),
         statusButton("Manage", "open-options")
       );
       document.body.appendChild(badge);
     }
-    const hiddenButton = badge.querySelector('[data-nlc-action="toggle-hidden"]');
+    const keptButton = badge.querySelector('[data-nlc-action="toggle-kept"]');
     const blockedButton = badge.querySelector('[data-nlc-action="toggle-blocked"]');
     const skippedButton = badge.querySelector('[data-nlc-action="toggle-skipped"]');
-    hiddenButton.textContent = showHidden ? "Hide Hidden" : "Show Hidden";
-    hiddenButton.setAttribute("aria-pressed", showHidden ? "true" : "false");
+    keptButton.textContent = showKept ? "Hide Kept" : "Show Kept";
+    keptButton.setAttribute("aria-pressed", showKept ? "true" : "false");
     blockedButton.textContent = showBlocked ? "Hide Blocked" : "Show Blocked";
     blockedButton.setAttribute("aria-pressed", showBlocked ? "true" : "false");
     skippedButton.textContent = showSkipped ? "Hide Skipped" : "Show Skipped";
@@ -363,10 +333,8 @@
     const shown = total - counts.totalHidden;
     const pageText = curatedTotal == null ? "" : ` · batch ${curatedBatchNumber.toLocaleString()} · ${sourcePageRangeText()}`;
     badge.querySelector(".nlc-status-text").textContent =
-      `${shown.toLocaleString()} shown · ${state.reviewedAuthors.length.toLocaleString()} hidden authors` +
-      ` · ${state.blockedAuthors.length.toLocaleString()} excluded authors` +
-      ` · ${decisionCount("skip").toLocaleString()} skipped mods · ${decisionCount("keep").toLocaleString()} kept` +
-      ` · ${decisionCount("trim").toLocaleString()} trimmed${pageText}` +
+      `${shown.toLocaleString()} shown · ${state.blockedAuthors.length.toLocaleString()} excluded authors` +
+      ` · ${decisionCount("keep").toLocaleString()} kept mods · ${decisionCount("skip").toLocaleString()} skipped mods${pageText}` +
       (curatedLoading ? " · loading filtered catalogue" : "") +
       (curatedError ? ` · ${curatedError}` : "");
   }
@@ -553,6 +521,9 @@
       sortDirection: request.sortDirection,
       filters: request.filters,
       apiKeyConfigured,
+      showBlocked,
+      showKept,
+      showSkipped,
       page: request.page,
       index: curatedSourceIndex,
       batch: curatedBatchNumber
@@ -893,7 +864,7 @@
     const eyebrow = document.createElement("span");
     eyebrow.textContent = "Nexus Local Curator";
     const title = document.createElement("strong");
-    title.textContent = `${curatedVisibleCount.toLocaleString()} unreviewed mods in this batch`;
+    title.textContent = `${curatedVisibleCount.toLocaleString()} undecided mods in this batch`;
     identity.append(eyebrow, title);
     const page = document.createElement("div");
     page.className = "nlc-api-header-page";
@@ -908,10 +879,9 @@
   function sourceNodeIsVisible(node, gameDomainName) {
     const mod = ApiCore.normaliseApiMod(node, gameDomainName);
     const blocked = Core.authorIndexHas(blockedAuthorIndex, mod.author);
-    const reviewed = Core.authorIndexHas(reviewedAuthorIndex, mod.author);
     const decision = Core.decisionFor(state, mod);
-    const decisionVisible = !decision || (showSkipped && decision.status === "skip");
-    return (showBlocked || !blocked) && (showHidden || !reviewed) && decisionVisible;
+    const decisionVisible = !decision || (showSkipped && decision.status === "skip") || (showKept && decision.status === "keep");
+    return (showBlocked || !blocked) && decisionVisible;
   }
 
   function renderCuratedResults(response, gameDomainName, filters) {
@@ -942,7 +912,7 @@
       const message = document.createElement("span");
       message.textContent = response.scanPaused
         ? `No visible mods in source pages ${Number(response.streamStartPage || curatedPage).toLocaleString()}–${Number(response.streamEndPage || curatedPage).toLocaleString()}. Choose Next batch to continue.`
-        : "No unreviewed mods remain for the selected filters.";
+        : "No undecided mods remain for the selected filters.";
       empty.appendChild(message);
       nextDisplay.appendChild(empty);
     }
@@ -957,7 +927,7 @@
 
   function shouldUseCuratedCatalogue() {
     return Boolean(ApiCore && apiKeyConfigured && listingGame()) &&
-      Boolean(state.blockedAuthors.length || state.reviewedAuthors.length || state.modDecisions.length);
+      Boolean(state.blockedAuthors.length || state.modDecisions.length);
   }
 
   function recordDiagnostics(request, response, error) {
@@ -977,11 +947,9 @@
       filters: request.filters,
       apiKeyConfigured,
       listCounts: {
-        hiddenAuthors: state.reviewedAuthors.length,
         excludedAuthors: state.blockedAuthors.length,
         skippedMods: decisionCount("skip"),
-        keptMods: decisionCount("keep"),
-        trimmedMods: decisionCount("trim")
+        keptMods: decisionCount("keep")
       },
       response: response && response.ok ? {
         returnedMods: Array.isArray(response.nodes) ? response.nodes.length : 0,
@@ -1142,7 +1110,7 @@
       ...baseRequest,
       cursor: currentStreamCursor(),
       showBlocked,
-      showHidden,
+      showKept,
       showSkipped
     };
     showCuratedLoading();
@@ -1310,10 +1278,11 @@
         tile.dataset.nlcAuthorId = mod.author.userId || "";
         tile.dataset.nlcAuthorName = String(mod.author.username || "").trim().toLocaleLowerCase();
         const decision = Core.decisionFor(state, mod);
-        const shouldHide = (!authorCatalogue && (
-          (isAuthorBlocked(mod.author) && !showBlocked) ||
-          (isAuthorReviewed(mod.author) && !showHidden)
-        )) || Boolean(decision && decision.status === "skip" && !showSkipped);
+        const decidedHidden = Boolean(decision && (
+          (decision.status === "keep" && !showKept) ||
+          (decision.status === "skip" && !showSkipped)
+        ));
+        const shouldHide = (!authorCatalogue && isAuthorBlocked(mod.author) && !showBlocked) || decidedHidden;
         tile.classList.toggle("nlc-hidden", shouldHide);
         if (!shouldHide) ensureControls(tile, mod, decision);
       }
@@ -1323,10 +1292,6 @@
       const hidden = tiles.filter(tile => tile.classList.contains("nlc-hidden")).length;
       const counts = {
         totalHidden: hidden,
-        hiddenAuthorMods: tiles.filter(tile => {
-          const mod = Core.readModTile(tile);
-          return mod && isAuthorReviewed(mod.author);
-        }).length,
         excludedAuthorMods: tiles.filter(tile => {
           const mod = Core.readModTile(tile);
           return mod && isAuthorBlocked(mod.author);
@@ -1469,7 +1434,6 @@
 
   function trackingCentreStatus(author) {
     if (isAuthorBlocked(author)) return { label: "Blocked", className: "nlc-tracking-blocked" };
-    if (isAuthorReviewed(author)) return { label: "Hidden", className: "nlc-tracking-hidden" };
     if (author.username || author.userId) return { label: "Good", className: "nlc-tracking-good" };
     return { label: "Unknown", className: "nlc-tracking-unknown" };
   }
@@ -1536,14 +1500,14 @@
       return;
     }
     if (action === "relay-review") {
-      target.textContent = "Sending…";
+      target.textContent = "Exporting…";
       const ok = await reportVisiblePageToRelay().catch(() => false);
-      target.textContent = ok ? "Sent ✓" : "No relay";
-      setTimeout(() => { target.textContent = "Ask Claude"; }, 2500);
+      target.textContent = ok ? "Exported ✓" : "No relay";
+      setTimeout(() => { target.textContent = "Export mods"; }, 2500);
       return;
     }
-    if (action === "toggle-hidden") {
-      showHidden = !showHidden;
+    if (action === "toggle-kept") {
+      showKept = !showKept;
       currentSourceResponse = null;
       currentBatchNextCursor = null;
       loadedCuratedSignature = "";
@@ -1593,6 +1557,10 @@
     if (!mod) return;
     if (action === "block-author") {
       if (!mod.author.username && !mod.author.userId) return;
+      if (isAuthorProtected(mod.author)) {
+        ensureControls(tile, mod, Core.decisionFor(state, mod));
+        return;
+      }
       target.disabled = true;
       if (!isAuthorCataloguePage()) tile.classList.add("nlc-hidden");
       const paintedAt = performance.now();
@@ -1601,17 +1569,7 @@
       hideTilesForAuthor(mod.author);
       enqueuePersistence(Core.authorDecisionStorageKey(author), { kind: "author", status: "blocked", author });
       reportActionPerformance(action, actionStartedAt, paintedAt, updateStartedAt);
-    } else if (action === "review-author") {
-      if (!mod.author.username && !mod.author.userId) return;
-      target.disabled = true;
-      if (!isAuthorCataloguePage()) tile.classList.add("nlc-hidden");
-      const paintedAt = performance.now();
-      const updateStartedAt = performance.now();
-      const author = applyAuthorDecisionLocally("reviewed", mod.author);
-      hideTilesForAuthor(mod.author);
-      enqueuePersistence(Core.authorDecisionStorageKey(author), { kind: "author", status: "reviewed", author });
-      reportActionPerformance(action, actionStartedAt, paintedAt, updateStartedAt);
-    } else if (action === "unblock-author" || action === "unreview-author") {
+    } else if (action === "unblock-author") {
       if (!mod.author.username && !mod.author.userId) return;
       target.disabled = true;
       const updateStartedAt = performance.now();
@@ -1619,18 +1577,29 @@
       enqueuePersistence(Core.authorDecisionStorageKey(author), { kind: "author", status: "included", author });
       scheduleApply(0);
       reportActionPerformance(action, actionStartedAt, updateStartedAt, updateStartedAt);
-    } else if (action === "unkeep" || action === "untrim" || action === "unskip") {
+    } else if (action === "unkeep" || action === "unskip") {
       const updateStartedAt = performance.now();
       const next = Core.clearDecision(state, mod);
       saveState(next);
       enqueuePersistence(Core.modDecisionStorageKey(mod), { kind: "mod", status: "unreviewed", mod });
       reportActionPerformance(action, actionStartedAt, updateStartedAt, updateStartedAt);
     } else if (Core.VALID_STATUSES.has(action)) {
+      if ((action === "keep" && !showKept) || (action === "skip" && !showSkipped)) tile.classList.add("nlc-hidden");
       const updateStartedAt = performance.now();
+      const wasBlocked = action === "keep" && isAuthorBlocked(mod.author);
       const next = Core.setDecision(state, mod, action);
       saveState(next);
       const decision = Core.decisionFor(next, mod);
       enqueuePersistence(Core.modDecisionStorageKey(decision), { kind: "mod", mod: decision });
+      if (wasBlocked) {
+        const author = {
+          username: String(mod.author && mod.author.username || "").trim(),
+          userId: String(mod.author && mod.author.userId || "").trim(),
+          addedAt: new Date().toISOString(),
+          sourceUrl: String(mod.author && (mod.author.profileUrl || mod.author.sourceUrl) || location.href)
+        };
+        enqueuePersistence(Core.authorDecisionStorageKey(author), { kind: "author", status: "included", author });
+      }
       reportActionPerformance(action, actionStartedAt, updateStartedAt, updateStartedAt);
     }
   }, true);

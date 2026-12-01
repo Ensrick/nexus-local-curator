@@ -54,8 +54,10 @@ test("Manage defaults to skipped mods and only renders the selected saved list",
   const view = document.getElementById("manage-view");
   assert.equal(view.value, "skip");
   assert.equal(view.querySelector('option[value="skip"]').textContent, "Skipped mods (1)");
-  assert.equal(view.querySelector('option[value="hidden"]').textContent, "Hidden authors (1)");
+  assert.equal(view.querySelector('option[value="hidden"]'), null);
   assert.equal(view.querySelector('option[value="excluded"]').textContent, "Excluded authors / blocked (2)");
+  assert.equal(stored.reviewedAuthors.length, 0);
+  assert.equal(stored.retiredHiddenAuthorsBackup.authors[0].username, "HiddenOne");
   assert.equal(document.getElementById("excluded-authors-section").hidden, true);
   assert.equal(document.getElementById("authors-body").children.length, 0);
   assert.match(document.getElementById("mods-body").textContent, /Skipped mod/);
@@ -67,26 +69,18 @@ test("Manage defaults to skipped mods and only renders the selected saved list",
   assert.equal(document.getElementById("authors-body").children.length, 2);
   assert.equal(document.getElementById("mods-body").children.length, 0);
 
-  view.value = "hidden";
-  view.dispatchEvent(new dom.window.Event("change"));
-  assert.equal(document.getElementById("hidden-authors-section").hidden, false);
-  assert.match(document.getElementById("reviewed-authors-body").textContent, /HiddenOne/);
-  assert.equal(document.getElementById("authors-body").children.length, 0);
-
   view.value = "all";
   view.dispatchEvent(new dom.window.Event("change"));
   await new Promise(resolve => setTimeout(resolve, 0));
   assert.equal(stored.manageView, "all");
   assert.equal(document.getElementById("excluded-authors-section").hidden, false);
-  assert.equal(document.getElementById("hidden-authors-section").hidden, false);
   assert.equal(document.getElementById("mod-decisions-section").hidden, false);
   assert.match(document.getElementById("authors-body").textContent, /BlockedOne/);
-  assert.match(document.getElementById("reviewed-authors-body").textContent, /HiddenOne/);
   assert.match(document.getElementById("mods-body").textContent, /Skipped mod/);
   assert.match(document.getElementById("mods-body").textContent, /Kept mod/);
 });
 
-test("Manage lists trimmed mods in their own counted view", async t => {
+test("Manage migrates legacy Trim decisions into the counted Keep view", async t => {
   const dom = new JSDOM(html, {
     url: "moz-extension://nexus-local-curator/src/options.html",
     runScripts: "outside-only"
@@ -126,24 +120,26 @@ test("Manage lists trimmed mods in their own counted view", async t => {
 
   const document = dom.window.document;
   const view = document.getElementById("manage-view");
-  assert.equal(view.querySelector('option[value="trim"]').textContent, "Trimmed mods (2)");
-  assert.match(document.getElementById("summary").textContent, /2 trim/);
+  assert.equal(view.querySelector('option[value="trim"]'), null);
+  assert.equal(view.querySelector('option[value="keep"]').textContent, "Kept mods (3)");
+  assert.match(document.getElementById("summary").textContent, /3 keep/);
 
-  view.value = "trim";
+  view.value = "keep";
   view.dispatchEvent(new dom.window.Event("change"));
   await new Promise(resolve => setTimeout(resolve, 0));
 
   const body = document.getElementById("mods-body");
-  assert.equal(body.children.length, 2);
+  assert.equal(body.children.length, 3);
   assert.match(body.textContent, /Trimmed mod/);
-  assert.doesNotMatch(body.textContent, /Kept mod|Skipped mod/);
-  assert.equal(body.querySelector(".status-pill").textContent, "Trimmed");
+  assert.match(body.textContent, /Kept mod/);
+  assert.doesNotMatch(body.textContent, /Skipped mod/);
+  assert.equal(body.querySelector(".status-pill").textContent, "Keep");
   assert.equal(body.querySelector("a").href, "https://www.nexusmods.com/skyrimspecialedition/mods/12");
   assert.deepEqual(
     Array.from(body.querySelectorAll("[data-remove-type='mod']"), button => button.dataset.removeKey),
-    ["skyrimspecialedition:13", "skyrimspecialedition:12"]
+    ["skyrimspecialedition:13", "skyrimspecialedition:11", "skyrimspecialedition:12"]
   );
-  assert.equal(document.getElementById("manage-view-help").textContent, "2 trimmed mods.");
+  assert.equal(document.getElementById("manage-view-help").textContent, "3 kept mods.");
 
   view.value = "decisions";
   view.dispatchEvent(new dom.window.Event("change"));
@@ -152,7 +148,7 @@ test("Manage lists trimmed mods in their own counted view", async t => {
   assert.match(document.getElementById("mods-body").textContent, /Kept mod/);
 });
 
-test("Manage removes a hidden author without rebuilding the large table or awaiting storage", async t => {
+test("Manage removes an excluded author without rebuilding the large table or awaiting storage", async t => {
   const dom = new JSDOM(html, {
     url: "moz-extension://nexus-local-curator/src/options.html",
     runScripts: "outside-only"
@@ -160,13 +156,13 @@ test("Manage removes a hidden author without rebuilding the large table or await
   t.after(() => dom.window.close());
 
   const stored = {
-    schemaVersion: 4,
-    blockedAuthors: [],
-    reviewedAuthors: Array.from({ length: 1200 }, (_, index) => ({
-      username: `Hidden${String(index).padStart(4, "0")}`,
+    schemaVersion: 5,
+    blockedAuthors: Array.from({ length: 1200 }, (_, index) => ({
+      username: `Blocked${String(index).padStart(4, "0")}`,
       userId: String(index + 1),
       addedAt: "2026-08-14T00:00:00.000Z"
     })),
+    reviewedAuthors: [],
     modDecisions: [],
     settings: { showPageStatus: true }
   };
@@ -198,12 +194,12 @@ test("Manage removes a hidden author without rebuilding the large table or await
 
   const document = dom.window.document;
   const view = document.getElementById("manage-view");
-  view.value = "hidden";
+  view.value = "excluded";
   view.dispatchEvent(new dom.window.Event("change"));
   await new Promise(resolve => setTimeout(resolve, 0));
   storageWrites = 0;
 
-  const body = document.getElementById("reviewed-authors-body");
+  const body = document.getElementById("authors-body");
   assert.equal(body.children.length, 1200);
   const nextRow = body.children[1];
   const startedAt = performance.now();
@@ -214,8 +210,8 @@ test("Manage removes a hidden author without rebuilding the large table or await
   assert.equal(body.firstElementChild, nextRow, "existing rows should be retained instead of rebuilt");
   assert.ok(clickDurationMs < 200, `Remove click took ${clickDurationMs.toFixed(1)} ms`);
   assert.equal(storageWrites, 0, "the page must not write the full state during the click");
-  assert.equal(document.querySelector('option[value="hidden"]').textContent, "Hidden authors (1,199)");
+  assert.equal(document.querySelector('option[value="excluded"]').textContent, "Excluded authors / blocked (1,199)");
   assert.equal(runtimeMessages.at(-1).type, "persist-manage-operation");
   assert.equal(runtimeMessages.at(-1).operation, "remove");
-  assert.equal(runtimeMessages.at(-1).entry.username, "Hidden0000");
+  assert.equal(runtimeMessages.at(-1).entry.username, "Blocked0000");
 });

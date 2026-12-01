@@ -27,6 +27,7 @@
 param(
     [switch]$Status,
     [switch]$Register,
+    [switch]$Restart,
     [switch]$Stop
 )
 $ErrorActionPreference = 'Stop'
@@ -56,8 +57,17 @@ function Test-Port {
 }
 
 function Get-Health {
-    try { return Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 3 }
-    catch { return $null }
+    try {
+        $request = [System.Net.HttpWebRequest][System.Net.WebRequest]::Create("http://127.0.0.1:$Port/health")
+        $request.Proxy = $null
+        $request.Timeout = 3000
+        $response = $request.GetResponse()
+        try {
+            $reader = New-Object System.IO.StreamReader($response.GetResponseStream())
+            try { return ($reader.ReadToEnd() | ConvertFrom-Json) }
+            finally { $reader.Dispose() }
+        } finally { $response.Dispose() }
+    } catch { return $null }
 }
 
 function Get-RelayProcs {
@@ -101,6 +111,17 @@ function Report {
     }
     Write-Host "relay: NOT listening on 127.0.0.1:$Port (task $state); see $Spool\relay.log"
     return 1
+}
+
+if ($Restart -and ($Stop -or $Status)) { throw '-Restart cannot be combined with -Stop or -Status.' }
+if ($Restart) {
+    $task = Get-Task
+    if ($task) { Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue }
+    foreach ($p in Get-RelayProcs) {
+        Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    Start-Sleep -Milliseconds 500
+    Write-Output 'relay: stopped only the relay helper for a code reload; Firefox unchanged'
 }
 
 if ($Stop) {

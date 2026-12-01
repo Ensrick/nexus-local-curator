@@ -1,23 +1,66 @@
-# The curation relay: how the Ask Claude button reaches an assistant
+# The curation relay: exporting a Nexus listing for an assistant
+
+**Start here:** [CURATION_WORKFLOW.md](CURATION_WORKFLOW.md) is the mandatory
+operational runbook. `curation-sync.py` is the single approved-plan queue/readback
+entry point with machine-readable reports and nonzero incomplete-delivery exits.
+This file explains the transport; do not substitute rediscovery for the runbook.
+
+## Author exclusions: write a local file, refresh Nexus (0.16.1+)
+
+The permanent author bridge was added on 2026-10-15. First verify that Firefox
+actually has extension **0.16.1 or newer** installed and `/health` reports
+`author_protocol: 1`. Building an update does not install it. Upgrading the
+signed extension is a one-time prerequisite; no Firefox restart is required.
+
+For every approved author, first record its reason in the private build records,
+merge the approved keyed list, and protect later owner unblocks and Keeps.
+Then write/merge the delivery file with:
+
+```
+py -3 scripts/queue-author-decisions.py --approved-input <private-approved-authors.json>
+```
+
+The input is `{ "authors": [{ "username": "Example", "userId": "123" }] }`.
+The delivery file is `%TEMP%\nlc-relay\author-decisions-pending.json`. Refresh
+any Nexus page: the extension polls this file through the loopback relay and
+writes per-author decisions using its own `browser.storage.local` API.
+No screen automation, CSV import, browser restart or external DB writes.
+This does not turn author exclusions into individual mod Skips.
+
+The author queue is separate from `decisions-pending.json`: old extensions
+cannot consume it and silently drop author rows. `GET /author-decisions` is
+non-consuming and restricted from website origins. Only the extension's
+successful storage write sends `POST /author-decisions/ack` with the exact
+batch hash. The relay then archives `author-decisions-applied-*.json` and its
+`.ack.json` receipt. Keep protection and existing owner Include/Unexclude
+journal decisions veto queued blocks. A later merged batch cannot be consumed
+by a stale acknowledgement; queue writes/acks share a cross-process lock.
+
+For deployed relay code changes only, use `scripts/relay-ensure.ps1 -Restart`;
+that reloads the helper, **not Firefox**, without disabling its watchdog.
+Routine curation only writes the queue. Verify live blocked-author readback
+after acknowledgement, not merely file creation or a simulated test.
+
+The older statements below about a mod-only relay describe versions through
+0.16.0; they must not be used to bypass this protocol or claim author delivery.
 
 ## One paragraph
 
-The Firefox extension cannot talk to an AI directly. Its **Ask Claude** button
-POSTs the mods visible on the current Nexus listing to a tiny HTTP server on
-`127.0.0.1:38492` (`curation-relay.py`). The server writes the batch to a spool
-folder as JSON. Any assistant, in any tool, reads that folder, reviews the
-mods, and writes its verdicts back into the same folder. The extension polls
-the server every 3 seconds and applies whatever verdicts appear. The relay is
-therefore **not tied to any conversation or model**: it is a mailbox. The
-thing that used to tie it to one Claude Code session was only that the session
-had started the server as its own background job (so it died with the session)
-and was the only one that knew to look in the mailbox.
+The Firefox extension's **Export mods** button POSTs the mods visible on the
+current Nexus listing to a local HTTP server on `127.0.0.1:38492`
+(`curation-relay.py`). Each click overwrites
+`exports/latest-page.json` in this repository, including repeated clicks on
+the same page. The file contains the page URL, each visible mod's id, title,
+author, link and current curator decision, plus timestamps. The button does
+not start or prompt any AI. Give the file path to whichever assistant you want
+to review the list. The relay also keeps its existing spool copy and optional
+decision queue for agents that use those tools.
 
 ## Pieces
 
 | Piece | Path | Role |
 |---|---|---|
-| Relay server | `scripts/curation-relay.py` | Loopback HTTP server. `POST /page` (extension -> spool), `GET /decisions` (spool -> extension, consumes the queue), `GET /health` (side-effect-free probe). Logs to `relay.log`. Refuses to double-bind. |
+| Relay server | `scripts/curation-relay.py` | Loopback HTTP server. `POST /page` (extension -> latest export and spool), `GET /decisions` (spool -> extension, consumes the queue), `GET /health` (side-effect-free probe). Logs to `relay.log`. Refuses to double-bind. |
 | Always-on | Scheduled Task `NexusCurationRelay` | Starts the server at logon and every 5 minutes (watchdog; the server exits at once when the port is already served). Restart on failure 3x. Registered by `relay-ensure.ps1`. |
 | Ensure | `scripts/relay-ensure.ps1` | Idempotent: registers the task if missing, starts the relay if down, prints one status line. `-Status`, `-Register`, `-Stop` (stops AND disables the task). |
 | Intake | `scripts/relay-batch.py` | Turns the spool batch into a Markdown brief with Nexus metadata, files, description, curator state, MO2 install state, prior mentions in the build repo. `--out`, `--clip`, `--ids`, `--no-api`, `--json`. |
@@ -27,10 +70,12 @@ and was the only one that knew to look in the mailbox.
 | Live state | `scripts/curator_state.py` | Reads the extension's IndexedDB directly: `status_map()` -> `{modId: status}`. |
 
 Spool: `%TEMP%\nlc-relay\` (`C:\Users\danjo\AppData\Local\Temp\nlc-relay`).
+Agent-facing export: `C:\Users\danjo\source\repos\nexus-local-curator\exports\latest-page.json`.
+The export folder is ignored by Git and the file appears after the next click.
 
 | File | Meaning |
 |---|---|
-| `page-latest.json` | The last batch: `{url, mods[{modId, sourceUrl, title, author{username,userId}, decision}], reportedAt (UTC), receivedAt (local)}` |
+| `page-latest.json` | Spool copy of the last export: `{url, mods[{modId, sourceUrl, title, author{username,userId}, decision}], reportedAt (UTC), receivedAt (local)}` |
 | `pages.log.jsonl` | Every batch ever received, one per line |
 | `decisions-pending.json` | Verdicts waiting for the extension |
 | `decisions-applied-<stamp>.json` | The same file after the extension fetched it (renamed by the relay) |
@@ -38,6 +83,12 @@ Spool: `%TEMP%\nlc-relay\` (`C:\Users\danjo\AppData\Local\Temp\nlc-relay`).
 | `relay.log`, `relay.pid` | Server log (rotates at 1 MB) and pid |
 
 ## Using it from any assistant
+
+For recommendations only, ask the assistant to read
+`C:\Users\danjo\source\repos\nexus-local-curator\exports\latest-page.json`
+and review the linked mods. Reading the export does not change curator
+decisions. Use the decision queue below only when the user asks to apply
+verdicts.
 
 **Claude Code:** type `/ask-claude`. Variants `/ask-claude status`, `/ask-claude stop`.
 
@@ -64,7 +115,7 @@ Copy the reply, then:
 py -3 C:\Users\danjo\source\repos\nexus-local-curator\scripts\apply-verdicts.py --clipboard
 ```
 
-The button label says Claude; the pipeline does not care who answers.
+The export is model-neutral; no assistant is invoked when the button is clicked.
 
 ## Timing
 
@@ -83,6 +134,15 @@ The button label says Claude; the pipeline does not care who answers.
   register or kill the task by any route other than `relay-ensure.ps1`. The
   server refuses to double-bind, so a stray start is harmless but pointless.
 - Never write `keep` from a review. Installing in MO2 is what makes a Keep.
+- The legacy `/decisions` endpoint handles mod statuses only. Author Excludes use the separate durable author queue above and remain a separate
+  owner-approved list: record each private reason, then verify the browser's
+  live blocked-author state. A file edit or queued mod verdict is not proof of
+  an applied author block. If live author sync is unavailable, report it as
+  pending. Do not close/restart Firefox or directly write its database as a
+  routine curation step; `browser.storage.local` supports live updates.
+- After approved decisions, report only the remaining undecided page mods,
+  with a recommendation and brief reason each. Do not reprint applied Skips
+  and excluded-author mods unless the user explicitly asks for an audit.
 - The Nexus API key is resolved by `relay-batch.py` (arg, env
   `NEXUS_API_KEY`, `nexus.local.json` beside the scripts, then the
   crusader-de-tweaker copy). It is never printed and never committed.

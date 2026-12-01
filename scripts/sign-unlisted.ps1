@@ -1,3 +1,4 @@
+param([string]$CredentialPath = "D:\Private\NexusLocalCurator\amo-signing.credential.xml")
 $ErrorActionPreference = "Stop"
 
 $projectRoot = Split-Path -Parent $PSScriptRoot
@@ -9,8 +10,14 @@ if (-not (Test-Path -LiteralPath $webExt)) {
     throw "web-ext is not installed. Run npm install in $projectRoot first."
 }
 
-$issuer = (Read-Host "AMO API key (JWT issuer)").Trim()
-$secretSecure = Read-Host "AMO API secret (hidden)" -AsSecureString
+if (Test-Path -LiteralPath $CredentialPath) {
+    $credential = Import-Clixml -LiteralPath $CredentialPath
+    $issuer = $credential.UserName
+    $secretSecure = $credential.Password
+} else {
+    $issuer = (Read-Host "AMO API key (JWT issuer)").Trim()
+    $secretSecure = Read-Host "AMO API secret (hidden)" -AsSecureString
+}
 if (-not $issuer) {
     throw "The AMO API key cannot be empty."
 }

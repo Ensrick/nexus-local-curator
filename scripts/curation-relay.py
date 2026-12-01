@@ -16,6 +16,11 @@ Endpoints
                     decisions-applied-<stamp>.json. CONSUMES the queue: never
                     call it as a health probe.
   GET  /health      JSON status, side-effect free. Use this to probe.
+  GET  /author-decisions, POST /author-decisions/ack
+                    durable author queue (extension only; see RELAY.md).
+                    Protocol 2 clients also receive `included` rows (owner
+                    Unexclude); older clients see and acknowledge only the
+                    `blocked` rows, so they can never drop an Unexclude.
   GET  /ping        legacy probe, {"ok": true}
 
 Files in the spool: relay.log (rotated at 1 MB), relay.pid.
@@ -40,7 +45,13 @@ PIDFILE = os.path.join(SPOOL, "relay.pid")
 LAST_SIG = [""]
 STARTED = time.time()
 STATS = {"pages": 0, "decisions_served": 0, "last_page_at": None,
-         "last_decisions_at": None, "errors": 0}
+         "last_decisions_at": None, "errors": 0,
+         "extension_version": None, "extension_author_protocol": None,
+         "extension_seen_at": None}
+# Author rows an older (protocol 1) extension may receive. Everything else
+# waits for a protocol 2 extension.
+PROTOCOL1_STATUSES = ("blocked",)
+AUTHOR_INCLUDE_PROTOCOL = 2
 
 
 def log(msg):
@@ -86,6 +97,44 @@ def take_pending():
     return body
 
 
+def encode_author_rows(rows):
+    """Byte-exact encoding used by the queue writers (queue-author-decisions.py)."""
+    return (json.dumps(rows, ensure_ascii=True, indent=1) + "\n").encode("utf-8")
+
+
+def author_view(raw, rows, protocol):
+    """(rows, batchId) a client of `protocol` may apply; ([], None) for nothing.
+
+    The full batch keeps its historical id, sha256 of the file bytes. A
+    protocol 1 view of a mixed batch is hashed over its own exact encoding so
+    its acknowledgement retires only the rows that client actually applied.
+    """
+    if protocol >= AUTHOR_INCLUDE_PROTOCOL:
+        view = rows
+    else:
+        view = [r for r in rows if isinstance(r, dict) and r.get("status") in PROTOCOL1_STATUSES]
+    if not view:
+        return [], None
+    if len(view) == len(rows):
+        return view, hashlib.sha256(raw).hexdigest()
+    return view, hashlib.sha256(encode_author_rows(view)).hexdigest()
+
+
+def author_counts():
+    try:
+        with open(AUTHOR_PENDING, "rb") as f:
+            rows = json.loads(f.read())
+    except Exception:
+        return None
+    if not isinstance(rows, list):
+        return None
+    counts = {}
+    for r in rows:
+        status = str(r.get("status") if isinstance(r, dict) else "invalid")
+        counts[status] = counts.get(status, 0) + 1
+    return counts
+
+
 def page_summary():
     try:
         page = json.load(open(PAGE_LATEST, encoding="utf-8"))
@@ -113,7 +162,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", origin)
         self.send_header("Cache-Control", "no-store")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-NLC-Author-Relay")
+        self.send_header("Access-Control-Allow-Headers",
+                         "Content-Type, X-NLC-Author-Relay, X-NLC-Author-Protocol, X-NLC-Extension-Version")
         self.end_headers()
         if body:
             self.wfile.write(body)
@@ -136,6 +186,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/author-decisions/ack":
             if not self._author_client():
                 return self._reply(403)
+            self._note_extension()
             length = int(self.headers.get("Content-Length") or 0)
             if not 0 < length <= 1024:
                 return self._reply(400)
@@ -187,10 +238,29 @@ class Handler(BaseHTTPRequestHandler):
             return self._reply(409)
         with open(AUTHOR_PENDING, "rb") as f:
             raw = f.read()
-        if acknowledgement.get("batchId") != hashlib.sha256(raw).hexdigest():
-            return self._reply(409)
-        destination = os.path.join(SPOOL, "author-decisions-applied-" + time.strftime("%Y%m%d-%H%M%S") + "-" + acknowledgement["batchId"][:12] + ".json")
-        os.replace(AUTHOR_PENDING, destination)
+        batch_id = acknowledgement.get("batchId")
+        destination = os.path.join(SPOOL, "author-decisions-applied-" + time.strftime("%Y%m%d-%H%M%S") + "-" + str(batch_id)[:12] + ".json")
+        if batch_id == hashlib.sha256(raw).hexdigest():
+            os.replace(AUTHOR_PENDING, destination)
+        else:
+            # A protocol 1 client acknowledged its blocked-only view: retire
+            # exactly those rows and keep the rest (Unexcludes) queued.
+            try:
+                rows = json.loads(raw)
+            except ValueError:
+                return self._reply(409)
+            if not isinstance(rows, list):
+                return self._reply(409)
+            view, view_id = author_view(raw, rows, 1)
+            if not view or len(view) == len(rows) or batch_id != view_id:
+                return self._reply(409)
+            rest = [r for r in rows if not (isinstance(r, dict) and r.get("status") in PROTOCOL1_STATUSES)]
+            with open(destination, "wb") as f:
+                f.write(encode_author_rows(view))
+            tmp = AUTHOR_PENDING + ".ack.tmp"
+            with open(tmp, "wb") as f:
+                f.write(encode_author_rows(rest))
+            os.replace(tmp, AUTHOR_PENDING)
         with open(destination + ".ack.json", "w", encoding="utf-8") as f:
             json.dump({"receivedAt": time.strftime("%Y-%m-%dT%H:%M:%S"), **acknowledgement}, f)
         log("[author-decisions] browser acknowledged durable local storage")
@@ -211,6 +281,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/author-decisions":
             if not self._author_client():
                 return self._reply(403)
+            self._note_extension()
             with AUTHOR_QUEUE_LOCK:
                 if not os.path.exists(AUTHOR_PENDING):
                     return self._reply(200, b'{"decisions": []}')
@@ -219,7 +290,10 @@ class Handler(BaseHTTPRequestHandler):
                 decisions = json.loads(raw)
                 if not isinstance(decisions, list):
                     return self._reply(500)
-                body = {"batchId": hashlib.sha256(raw).hexdigest(), "decisions": decisions}
+                view, batch_id = author_view(raw, decisions, self._author_protocol())
+                if not view:
+                    return self._reply(200, b'{"decisions": []}')
+                body = {"batchId": batch_id, "decisions": view}
             return self._reply(200, json.dumps(body).encode("utf-8"))
         if self.path == "/ping":
             return self._reply(200, b'{"ok": true}')
@@ -230,6 +304,8 @@ class Handler(BaseHTTPRequestHandler):
                     "pending": os.path.exists(PENDING),
                     "author_pending": os.path.exists(AUTHOR_PENDING),
                     "author_protocol": 1,
+                    "author_include_protocol": AUTHOR_INCLUDE_PROTOCOL,
+                    "author_pending_counts": author_counts(),
                     "page_latest": page_summary(), **STATS}
             return self._reply(200, json.dumps(body).encode("utf-8"))
         if self.path != "/decisions":
@@ -242,6 +318,19 @@ class Handler(BaseHTTPRequestHandler):
         STATS["last_decisions_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
         log(f"[decisions] served {n}")
         return self._reply(200, body)
+
+    def _author_protocol(self):
+        value = str(self.headers.get("X-NLC-Author-Protocol", "") or "")
+        return int(value) if re.fullmatch(r"[1-9]\d{0,2}", value) else 1
+
+    def _note_extension(self):
+        # Lets /health show which extension build is polling, so a deployment
+        # can be confirmed without touching Firefox or its storage.
+        version = str(self.headers.get("X-NLC-Extension-Version", "") or "")
+        if re.fullmatch(r"\d{1,4}(?:\.\d{1,6}){0,3}", version):
+            STATS["extension_version"] = version
+        STATS["extension_author_protocol"] = self._author_protocol()
+        STATS["extension_seen_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
 
     def _author_client(self):
         # Browser pages cannot forge Origin, and cannot send our custom header

@@ -51,3 +51,6 @@ browser acknowledgement AND live blocked-author readback; queued is not live.
 Older installed extension versions cannot read this author queue and require
 one signed extension update, not a Firefox restart or database edit.
 Never describe a private file edit as a live browser block.
+Extension0.17.0 (author relay protocol 2) adds owner Unexcludes
+(`queue-decisions.py include-author`) and lifts a relay Keep's author block;
+older extensions are shown only block rows. See `scripts/RELAY.md`.

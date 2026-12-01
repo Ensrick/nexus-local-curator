@@ -14,6 +14,8 @@ queue=load('author_test_queue','queue-author-decisions.py')
 
 class Request:
     _author_client=relay.Handler._author_client
+    _author_protocol=relay.Handler._author_protocol
+    _note_extension=relay.Handler._note_extension
     _ack_author_queue=relay.Handler._ack_author_queue
     def __init__(self,path,body=None,origin='moz-extension://abcdef12-1234'):
         self.path=path;raw=json.dumps(body).encode() if body is not None else b''

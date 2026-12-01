@@ -233,6 +233,25 @@
     return state;
   }
 
+  // Every author block still on record (legacy list or journal), before Keep
+  // protection hides it. An owner Include removes an author from this list;
+  // a Keep only masks it, so a later Unkeep would bring the block back.
+  function recordedAuthorBlocks(input) {
+    const source = input || {};
+    const blocked = (Array.isArray(source.blockedAuthors) ? source.blockedAuthors : [])
+      .map(normaliseAuthor)
+      .filter(author => author.username || author.userId);
+    const included = [];
+    for (const [key, value] of Object.entries(source)) {
+      if (!key.startsWith(AUTHOR_DECISION_PREFIX) || !value || !value.author) continue;
+      const author = normaliseAuthor(value.author);
+      if (value.status === "blocked") blocked.push(author);
+      else if (value.status === "included" || value.status === "reviewed") included.push(author);
+    }
+    const includedIndex = createAuthorIndex(included);
+    return dedupeBy(blocked.filter(author => !authorIndexHas(includedIndex, author)), authorKey);
+  }
+
   function authorsMatch(left, right) {
     const leftId = String(left && left.userId || "").trim();
     const rightId = String(right && right.userId || "").trim();
@@ -440,6 +459,7 @@
     parseModUrl,
     publicBlocklistCsv,
     readModTile,
+    recordedAuthorBlocks,
     setDecision,
     stateFromStorage,
     stateToCsv,

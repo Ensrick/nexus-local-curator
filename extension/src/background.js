@@ -515,7 +515,9 @@ async function fetchLegacyModAuthors(decisions, apiKey) {
           const username = String(uploader.name || node && node.author || "").trim();
           const userId = String(uploader.memberId || "").trim();
           if (!modId || (!username && !userId)) continue;
-          found.set(`${game}:${modId}`, { username, userId });
+          // The page's free-text author credit can name a different member
+          // than the uploader; Keep protection checks both.
+          found.set(`${game}:${modId}`, { username, userId, credit: String(node && node.author || "").trim() });
         }
         if (offset + LEGACY_AUTHOR_BATCH_SIZE < entries.length) {
           await new Promise(resolve => setTimeout(resolve, 75));
@@ -528,54 +530,136 @@ async function fetchLegacyModAuthors(decisions, apiKey) {
   return { found, failures };
 }
 
-async function reconcileKeepProtection() {
+function keepAuthorProfileUrl(author) {
+  if (author.userId) return `https://www.nexusmods.com/users/${encodeURIComponent(author.userId)}?tab=user+files`;
+  return author.username ? `https://www.nexusmods.com/profile/${encodeURIComponent(author.username)}/mods` : "";
+}
+
+function enrichKeepDecision(decision, author) {
+  return {
+    ...decision,
+    author: author.username,
+    authorUserId: author.userId,
+    authorProfileUrl: keepAuthorProfileUrl(author)
+  };
+}
+
+// A Keep's author lives in the per-mod journal as well as the legacy list,
+// and the journal wins on read. Enriching only the list left relay Keeps
+// without an author, so their blocked authors stayed blocked.
+function persistEnrichedKeepJournals(stored, authors) {
+  const writes = [];
+  for (const [key, value] of Object.entries(stored)) {
+    if (!key.startsWith(MOD_DECISION_PREFIX) || !value || !value.mod || value.status === "unreviewed") continue;
+    const decision = Core.normaliseState({ modDecisions: [value.mod] }).modDecisions[0];
+    if (!decision || decision.status !== "keep" || decision.author || decision.authorUserId) continue;
+    const author = authors.get(decision.key);
+    if (!author) continue;
+    const enriched = enrichKeepDecision(value.mod, author);
+    writes.push(persistLocalDelta({ key, value: { kind: "mod", status: "reviewed", mod: enriched, sourceId: String(value.sourceId || "keep-protection") } }));
+  }
+  return writes;
+}
+
+// The owner's Include click, as data: one `included` journal entry under the
+// author's key. Null when no block is on record, so repeats change nothing.
+function includeDecisionFor(records, requested) {
+  const matches = records.filter(record => Core.authorsMatch(record, requested));
+  if (!matches.length) return null;
+  const userId = String(requested.userId || (matches.find(record => record.userId) || {}).userId || "").trim();
+  const username = String(requested.username ||
+    (matches.find(record => userId && record.userId === userId && record.username) || matches.find(record => record.username) || {}).username || "").trim();
+  const author = {
+    username,
+    userId,
+    addedAt: new Date().toISOString(),
+    sourceUrl: userId ? `https://www.nexusmods.com/users/${encodeURIComponent(userId)}` : keepAuthorProfileUrl({ username, userId })
+  };
+  return { key: Core.authorDecisionStorageKey(author), author };
+}
+
+// Keep protection. Without options it is the install-time pass over every
+// Keep that lacks author metadata. With `modKeys` it covers just those Keeps
+// (relay Keeps) and also lifts their authors' blocks: a Keep is the owner's
+// decision to use that author's work, the same as his Keep click in a tile.
+async function reconcileKeepProtection(options = {}) {
+  const scope = options.modKeys instanceof Set ? options.modKeys : null;
   const stored = combineLocalStorageSnapshot(await browser.storage.local.get(null));
   const rawBlockedCount = Array.isArray(stored.blockedAuthors) ? stored.blockedAuthors.length : 0;
   let state = Core.stateFromStorage(stored);
-  const missing = state.modDecisions.filter(decision =>
-    decision.status === "keep" && !decision.author && !decision.authorUserId
-  );
+  const inScope = decision => decision.status === "keep" && (!scope || scope.has(decision.key));
+  const lacksAuthor = decision => inScope(decision) && !decision.author && !decision.authorUserId;
   let resolved = 0;
   let failures = [];
+  const lookedUp = new Map();
+  const applyAuthors = found => {
+    const enriched = state.modDecisions.map(decision => {
+      if (!lacksAuthor(decision)) return decision;
+      const author = found.get(decision.key);
+      if (!author) return decision;
+      resolved += 1;
+      lookedUp.set(decision.key, author);
+      return enrichKeepDecision(decision, author);
+    });
+    state = Core.normaliseState({ ...state, modDecisions: enriched });
+  };
 
+  // A legacy-list copy of the same Keep often still carries its author.
+  const listed = new Map(Core.normaliseState({ modDecisions: stored.modDecisions }).modDecisions
+    .filter(decision => decision.status === "keep" && (decision.author || decision.authorUserId))
+    .map(decision => [decision.key, { username: decision.author, userId: decision.authorUserId }]));
+  if (listed.size) applyAuthors(listed);
+
+  const missing = state.modDecisions.filter(lacksAuthor);
   if (missing.length) {
     const apiKey = await readApiKey();
     if (apiKey) {
       const lookup = await fetchLegacyModAuthors(missing, apiKey);
       failures = lookup.failures;
-      const enriched = state.modDecisions.map(decision => {
-        if (decision.status !== "keep" || decision.author || decision.authorUserId) return decision;
-        const author = lookup.found.get(`${decision.game}:${decision.modId}`);
-        if (!author) return decision;
-        resolved += 1;
-        return {
-          ...decision,
-          author: author.username,
-          authorUserId: author.userId,
-          authorProfileUrl: author.userId
-            ? `https://www.nexusmods.com/users/${encodeURIComponent(author.userId)}?tab=user+files`
-            : author.username
-              ? `https://www.nexusmods.com/profile/${encodeURIComponent(author.username)}/mods`
-              : ""
-        };
-      });
-      state = Core.normaliseState({ ...state, modDecisions: enriched });
+      applyAuthors(lookup.found);
     } else {
       failures = ["No Nexus API key is configured for older Keep records without author metadata."];
     }
   }
+
+  const writes = persistEnrichedKeepJournals(stored, lookedUp);
+  let includedAuthors = 0;
+  if (scope) {
+    let records = Core.recordedAuthorBlocks(stored);
+    for (const decision of state.modDecisions) {
+      if (!inScope(decision)) continue;
+      const uploader = Core.decisionAuthor(decision);
+      const credit = String(lookedUp.get(decision.key) && lookedUp.get(decision.key).credit || "").trim();
+      const candidates = [uploader];
+      if (credit && !Core.authorsMatch({ username: credit }, uploader)) candidates.push({ username: credit, userId: "" });
+      for (const candidate of candidates) {
+        if (!candidate.username && !candidate.userId) continue;
+        const include = includeDecisionFor(records, candidate);
+        if (!include) continue;
+        records = records.filter(record => !Core.authorsMatch(record, include.author));
+        includedAuthors += 1;
+        writes.push(persistLocalDelta({ key: include.key, value: { kind: "author", status: "included", author: include.author, sourceId: "keep-protection" } }));
+      }
+    }
+  }
+  const results = await Promise.all(writes);
+  if (results.some(result => !result.ok)) failures.push("A Keep-protection journal write failed.");
 
   const report = {
     schemaVersion: Core.SCHEMA_VERSION,
     completedAt: new Date().toISOString(),
     removedExcludedAuthors: Math.max(0, rawBlockedCount - state.blockedAuthors.length),
     enrichedKeepDecisions: resolved,
+    includedAuthors,
     unresolvedKeepDecisions: state.modDecisions.filter(decision =>
-      decision.status === "keep" && !decision.author && !decision.authorUserId
+      inScope(decision) && !decision.author && !decision.authorUserId
     ).length,
     failures: failures.slice(0, 3)
   };
-  await browser.storage.local.set({ ...state, keepProtectionReconciliation: report });
+  // The full pass also compacts the legacy lists; a scoped relay pass only
+  // writes journal entries so it never rewrites the whole author list.
+  if (scope) await browser.storage.local.set({ keepProtectionReconciliation: report });
+  else await browser.storage.local.set({ ...state, keepProtectionReconciliation: report });
   return { ok: failures.length === 0, ...report, error: failures[0] || "" };
 }
 
@@ -793,9 +877,15 @@ async function performRelayPoll() {
   let decisions;
   try { decisions = await response.json(); } catch (_error) { return { ok: true, applied: 0 }; }
   if (!Array.isArray(decisions)) return { ok: true, applied: 0 };
-  await applyRelayDecisionList(decisions);
+  const keepProtection = await applyRelayDecisionList(decisions);
   const authors = await pollRelayAuthorDecisions();
-  return { ok: true, applied: decisions.length, authorApplied: authors.applied || 0 };
+  return {
+    ok: true,
+    applied: decisions.length,
+    authorApplied: authors.applied || 0,
+    authorIncluded: authors.included || 0,
+    keepIncludedAuthors: keepProtection && keepProtection.includedAuthors || 0
+  };
 }
 
 // MV3 event pages suspend their timers. Delivery must not depend on a visible
@@ -810,8 +900,17 @@ async function initialiseRelayDelivery() {
 
 // Separate durable queue: old extensions must never consume/drop author rows
 // as unknown mod decisions. Acknowledge only after storage.local.set resolves.
+// Protocol 2 adds `included` rows (owner Unexclude). The relay shows older
+// extensions only the `blocked` rows, so they can never acknowledge, and so
+// drop, an Unexclude they cannot apply.
+const AUTHOR_RELAY_PROTOCOL = "2";
+
+function authorRelayHeaders() {
+  return { "X-NLC-Author-Relay": "1", "X-NLC-Author-Protocol": AUTHOR_RELAY_PROTOCOL, "X-NLC-Extension-Version": APP_VERSION };
+}
+
 async function pollRelayAuthorDecisions() {
-  const headers = { "X-NLC-Author-Relay": "1" };
+  const headers = authorRelayHeaders();
   const response = await relayFetch("/author-decisions", { method: "GET", headers });
   if (!response) return { ok: false, applied: 0 };
   const batch = await response.json();
@@ -820,33 +919,52 @@ async function pollRelayAuthorDecisions() {
   }
   const stored = combineLocalStorageSnapshot(await browser.storage.local.get(null));
   const state = Core.stateFromStorage(stored);
+  let records = Core.recordedAuthorBlocks(stored);
+  const includedThisBatch = [];
   const writes = [];
   let protectedCount = 0;
+  let includedCount = 0;
+  let notBlockedCount = 0;
   for (const decision of batch.decisions) {
     const input = decision && decision.author;
     const userId = String(input && input.userId || "").trim();
     const username = String(input && input.username || "").trim();
     const queuedAt = Date.parse(decision && decision.queuedAt || "");
-    if (!/^[1-9]\d*$/.test(userId) || !username || username.length > 200 || !Number.isFinite(queuedAt) || decision.status !== "blocked") continue;
+    if (!Number.isFinite(queuedAt) || username.length > 200) continue;
+    if (decision.status === "included") {
+      if ((userId && !/^[1-9]\d*$/.test(userId)) || (!userId && !username)) continue;
+      const include = includeDecisionFor(records, { username, userId });
+      if (!include) {
+        notBlockedCount += 1;
+        continue;
+      }
+      records = records.filter(record => !Core.authorsMatch(record, include.author));
+      includedThisBatch.push(include.author);
+      includedCount += 1;
+      writes.push(persistLocalDelta({ key: include.key, value: { kind: "author", status: "included", author: include.author, sourceId: "author-curation-relay" } }));
+      continue;
+    }
+    if (!/^[1-9]\d*$/.test(userId) || !username || decision.status !== "blocked") continue;
     const author = { username, userId, addedAt: new Date(queuedAt).toISOString(), sourceUrl: `https://www.nexusmods.com/users/${userId}` };
     const key = Core.authorDecisionStorageKey(author);
     const protectedJournal = Object.entries(stored).some(([entryKey, value]) =>
       entryKey.startsWith(AUTHOR_DECISION_PREFIX) && value && Core.authorsMatch(value.author, author) &&
       (["included", "reviewed"].includes(value.status) || Date.parse(value.author && value.author.addedAt || "") > queuedAt)
-    );
+    ) || includedThisBatch.some(included => Core.authorsMatch(included, author));
     if (protectedJournal || Core.authorHasKeptMod(state, author)) {
       protectedCount += 1;
       continue;
     }
+    records.push(author);
     writes.push(persistLocalDelta({ key, value: { kind: "author", status: "blocked", author, sourceId: "author-curation-relay" } }));
   }
   const results = await Promise.all(writes);
   if (results.some(result => !result.ok)) return { ok: false, applied: 0 };
   const ack = await relayFetch("/author-decisions/ack", {
     method: "POST", headers: { ...headers, "Content-Type": "application/json" },
-    body: JSON.stringify({ batchId: batch.batchId, applied: results.length, protected: protectedCount })
+    body: JSON.stringify({ batchId: batch.batchId, applied: results.length, protected: protectedCount, included: includedCount, notBlocked: notBlockedCount })
   });
-  return { ok: Boolean(ack), applied: results.length, protected: protectedCount };
+  return { ok: Boolean(ack), applied: results.length, protected: protectedCount, included: includedCount, notBlocked: notBlockedCount };
 }
 
 function armRelayPolling() {
@@ -867,14 +985,18 @@ async function applyRelayDecisionList(decisions) {
   // flush timer, so awaiting each entry serializes a large batch into one flush
   // per decision (a second apiece) instead of one flush for the whole batch.
   const writes = [];
+  const keptKeys = new Set();
   for (const decision of decisions) {
     const mod = decision && decision.mod;
     const requestedStatus = String(decision && decision.status || "").toLocaleLowerCase();
     if (!mod || !mod.modId || !RELAY_VALID_DECISIONS.has(requestedStatus)) continue;
     const status = requestedStatus === "trim" || requestedStatus === "maybe" ? "keep" : requestedStatus;
     const game = String(mod.game || "skyrimspecialedition").trim().toLocaleLowerCase();
-    const key = "nlcModDecision:" + encodeURIComponent(`${game}:${String(mod.modId).trim()}`);
+    const modKey = `${game}:${String(mod.modId).trim()}`;
+    const key = "nlcModDecision:" + encodeURIComponent(modKey);
     const payload = { ...mod, game };
+    if (status === "keep") keptKeys.add(modKey);
+    else keptKeys.delete(modKey);
     writes.push(persistLocalDelta({
       key,
       value: status === "unreviewed"
@@ -883,6 +1005,15 @@ async function applyRelayDecisionList(decisions) {
     }));
   }
   await Promise.all(writes);
+  // The decisions are stored first: GET /decisions already consumed the queue,
+  // so nothing slower (an API author lookup) may stand in front of that write.
+  if (!keptKeys.size) return null;
+  try {
+    return await reconcileKeepProtection({ modKeys: keptKeys });
+  } catch (error) {
+    console.error("Nexus Local Curator could not apply Keep protection for relay Keeps", error);
+    return null;
+  }
 }
 
 async function reportPageToRelay(message) {

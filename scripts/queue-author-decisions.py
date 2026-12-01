@@ -6,31 +6,23 @@ Requires extension0.16.1+, relay author_protocol1. GET is non-consuming; only
 the extension's successful storage write acknowledges the exact queued batch.
 """
 import argparse,datetime,json,os,pathlib
-from author_queue import locked
+from author_queue import locked,read_rows,replace_rows,row_author,same_author
 
 def merge(path,authors):
     with locked(path):return _merge(path,authors)
 
 def _merge(path,authors):
-    before=path.read_bytes() if path.exists() else None
-    rows=json.loads(before or b'[]')
-    if not isinstance(rows,list):raise ValueError('Author queue must be an array.')
-    keys={str(r['author']['userId']) for r in rows}
-    if len(keys)!=len(rows):raise ValueError('Duplicate existing author decisions; inspect first.')
+    before,rows=read_rows(path)
     stamp=datetime.datetime.now(datetime.timezone.utc).isoformat()
     for author in authors:
         uid=str(author.get('userId') or '').strip();name=str(author.get('username') or '').strip()
         if not uid.isascii() or not uid.isdigit() or int(uid)<=0 or not name or len(name)>200:
             raise ValueError('Each approved author needs a positive numeric userId and username.')
-        if uid in keys:continue
+        # Any pending row for this member wins, and so does a pending owner
+        # Unexclude queued by name: never turn his Unexclude back into a block.
+        if any(row_author(r)[0]==uid or (r.get('status')=='included' and same_author(r,'',name)) for r in rows):continue
         rows.append({'kind':'author','status':'blocked','queuedAt':stamp,'author':{'username':name,'userId':uid}})
-        keys.add(uid)
-    encoded=(json.dumps(rows,ensure_ascii=True,indent=1)+'\n').encode('utf-8')
-    if (path.read_bytes() if path.exists() else None)!=before:raise RuntimeError('Queue changed; retry fresh merge.')
-    path.parent.mkdir(parents=True,exist_ok=True)
-    tmp=path.with_name(path.name+'.author-queue.tmp');tmp.write_bytes(encoded)
-    if (path.read_bytes() if path.exists() else None)!=before:raise RuntimeError('Queue changed; retry fresh merge.')
-    os.replace(tmp,path)
+    replace_rows(path,before,rows)
     return len(rows)
 
 if __name__=='__main__':

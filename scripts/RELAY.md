@@ -41,6 +41,57 @@ that reloads the helper, **not Firefox**, without disabling its watchdog.
 Routine curation only writes the queue. Verify live blocked-author readback
 after acknowledgement, not merely file creation or a simulated test.
 
+## Owner Unexclude, unskip and Keep (0.17.0+, 2026-11-30)
+
+Owner rule, 2026-11-30: "Allow the curator to unskip and to unexclude
+authors." The curator applies his decisions; it never originates them. Keeps
+still need his words (`keep --asked`).
+
+**Unexclude an author:**
+
+```
+py -3 scripts/queue-decisions.py include-author <memberId-or-username>... --quote "his words"
+```
+
+It merges an `included` row per author into the same durable author queue,
+under its lock (an undelivered batch is never replaced; a pending block for the
+same author is replaced by the newer Unexclude). Each request is logged to the
+private `_private/skyrim-mod-assistant/work/author-include-requests.jsonl`;
+real names never go in this repository. Extension 0.17.0+ writes exactly what
+his Include click writes: an `included` journal entry under the author's key
+(`nlcAuthorDecision:id:<memberId>`), which lifts the block, marks him
+unexcluded for the private guards, and vetoes later queued blocks. A name-only
+request takes the member id from the block on record. An author with no block
+on record is left untouched, so repeats are harmless.
+
+**Protocol 2.** The extension sends `X-NLC-Author-Protocol: 2` and its version.
+The relay gives older extensions only the `blocked` rows, hashed over that
+view, and their acknowledgement retires only those rows: an extension that
+cannot apply an Unexclude can never acknowledge, and so drop, one. `/health`
+reports `author_include_protocol: 2`, `author_pending_counts`, and the polling
+build as `extension_version` / `extension_seen_at`. `include-author` refuses
+unless the running relay reports `author_include_protocol` 2; after a relay code
+change run `relay-ensure.ps1 -Restart` (relay only, never Firefox).
+
+**Keep lifts the author's block.** A relay Keep (`keep`, `trim`, `maybe`) now
+runs the scoped Keep-protection pass: it finds the Keep's uploader (from the
+relay row, the stored decision, or one Nexus API lookup that also returns the
+free-text author credit) and writes the same `included` entry for any of them
+with a block on record, as his Keep click does. `queue-decisions.py` sends the
+uploader with every Keep (today's pages, else the Nexus API). Why it failed
+before: relay Keeps carried no author, the Keep-protection pass ran only at
+install, and its enrichment went to the legacy list while the per-mod journal
+copy without an author won on read. The install-time pass now also enriches
+the journal copy; it masks blocks but does not write Unexcludes en masse.
+
+**Unskip.** A queued `keep` or `unreviewed` replaces a live Skip, whether it is
+held in the journal or the legacy list (tested; the extension needed no change).
+Without a page sent today, use `unreviewed --asked` with a `status: unreviewed`
+row and his quote in `records/keep-requests.jsonl`.
+
+Verify live, not queued: `frontier.cb.is_blocked` / `was_unexcluded` on fresh
+state, and the ack receipt (`included`, `notBlocked`, `protected` counts).
+
 The older statements below about a mod-only relay describe versions through
 0.16.0; they must not be used to bypass this protocol or claim author delivery.
 
@@ -65,7 +116,7 @@ decision queue for agents that use those tools.
 | Ensure | `scripts/relay-ensure.ps1` | Idempotent: registers the task if missing, starts the relay if down, prints one status line. `-Status`, `-Register`, `-Stop` (stops AND disables the task). |
 | Intake | `scripts/relay-batch.py` | Turns the spool batch into a Markdown brief with Nexus metadata, files, description, curator state, MO2 install state, prior mentions in the build repo. `--out`, `--clip`, `--ids`, `--no-api`, `--json`. |
 | Instructions | `scripts/ASSISTANT_PROMPT.md` | Model-neutral reviewer rules and the reply format. The Claude Code skill `/ask-claude` is a thin wrapper around this file. |
-| Queue | `scripts/queue-decisions.py` | Writes `decisions-pending.json` with two guards: never clobbers an undelivered batch, never decides an id that was not on a page sent today. |
+| Queue | `scripts/queue-decisions.py` | Writes `decisions-pending.json` with two guards: never clobbers an undelivered batch, never decides an id that was not on a page sent today. `include-author` merges owner Unexcludes into the author queue instead. |
 | Apply pasted verdicts | `scripts/apply-verdicts.py` | Parses the `verdicts` block from any assistant's reply (file, stdin, or `--clipboard`) and queues it through the same guards. |
 | Live state | `scripts/curator_state.py` | Reads the extension's IndexedDB directly: `status_map()` -> `{modId: status}`. |
 
@@ -133,7 +184,10 @@ The export is model-neutral; no assistant is invoked when the button is clicked.
 - Never start `curation-relay.py` as a background job of a session, and never
   register or kill the task by any route other than `relay-ensure.ps1`. The
   server refuses to double-bind, so a stray start is harmless but pointless.
-- Never write `keep` from a review. Installing in MO2 is what makes a Keep.
+- Never write `keep` from a review. A Keep needs the owner's words
+  (`keep --asked`); installing in MO2 is what makes a Keep.
+- The curator may unskip and unexclude authors on the owner's decisions
+  (`unreviewed --asked`, `include-author`); see the 0.17.0 section above.
 - The legacy `/decisions` endpoint handles mod statuses only. Author Excludes use the separate durable author queue above and remain a separate
   owner-approved list: record each private reason, then verify the browser's
   live blocked-author state. A file edit or queued mod verdict is not proof of

@@ -592,11 +592,22 @@ async function reconcileKeepProtection(options = {}) {
   let resolved = 0;
   let failures = [];
   const lookedUp = new Map();
+  const blockRecords = Core.recordedAuthorBlocks(stored);
+  // The install pass must not surface a deliberately excluded author's whole
+  // catalogue: Keep protection unblocks the entire author, so a historical
+  // Keep whose author still has a block on record stays without an author and
+  // the block stands. Only a newly applied Keep (scoped pass) lifts a block.
+  const held = new Set();
   const applyAuthors = found => {
     const enriched = state.modDecisions.map(decision => {
-      if (!lacksAuthor(decision)) return decision;
+      if (!lacksAuthor(decision) || held.has(decision.key)) return decision;
       const author = found.get(decision.key);
       if (!author) return decision;
+      if (!scope && blockRecords.some(record => Core.authorsMatch(record, author) ||
+        (author.credit && Core.authorsMatch(record, { username: author.credit, userId: "" })))) {
+        held.add(decision.key);
+        return decision;
+      }
       resolved += 1;
       lookedUp.set(decision.key, author);
       return enrichKeepDecision(decision, author);
@@ -610,7 +621,7 @@ async function reconcileKeepProtection(options = {}) {
     .map(decision => [decision.key, { username: decision.author, userId: decision.authorUserId }]));
   if (listed.size) applyAuthors(listed);
 
-  const missing = state.modDecisions.filter(lacksAuthor);
+  const missing = state.modDecisions.filter(decision => lacksAuthor(decision) && !held.has(decision.key));
   if (missing.length) {
     const apiKey = await readApiKey();
     if (apiKey) {
@@ -625,7 +636,7 @@ async function reconcileKeepProtection(options = {}) {
   const writes = persistEnrichedKeepJournals(stored, lookedUp);
   let includedAuthors = 0;
   if (scope) {
-    let records = Core.recordedAuthorBlocks(stored);
+    let records = blockRecords;
     for (const decision of state.modDecisions) {
       if (!inScope(decision)) continue;
       const uploader = Core.decisionAuthor(decision);
@@ -651,6 +662,7 @@ async function reconcileKeepProtection(options = {}) {
     removedExcludedAuthors: Math.max(0, rawBlockedCount - state.blockedAuthors.length),
     enrichedKeepDecisions: resolved,
     includedAuthors,
+    heldForBlockedAuthors: held.size,
     unresolvedKeepDecisions: state.modDecisions.filter(decision =>
       inScope(decision) && !decision.author && !decision.authorUserId
     ).length,

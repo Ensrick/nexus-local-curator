@@ -1,6 +1,7 @@
 "use strict";
 
 const ApiCore = globalThis.NexusCuratorApiCore;
+const Core = globalThis.NexusCuratorCore;
 const API_URL = "https://api.nexusmods.com";
 const GRAPHQL_URL = `${API_URL}/v2/graphql`;
 const API_PROTOCOL_VERSION = "1.7.1";
@@ -241,52 +242,15 @@ function combineLocalStorageSnapshot(stored) {
 
 async function readLocalFilterSnapshot() {
   const stored = combineLocalStorageSnapshot(await browser.storage.local.get(null));
-  const journalBlocked = [];
-  const journalReviewed = [];
-  const journalIncluded = [];
-  const journalModStatuses = new Map();
-  for (const [key, value] of Object.entries(stored)) {
-    if (key.startsWith(AUTHOR_DECISION_PREFIX) && value && value.author) {
-      if (value.status === "reviewed") journalReviewed.push(value.author);
-      else if (value.status === "included") journalIncluded.push(value.author);
-      else journalBlocked.push(value.author);
-    } else if (key.startsWith(MOD_DECISION_PREFIX) && value && value.mod) {
-      const mod = value.mod;
-      const modKey = `${String(mod.game || "unknown").trim().toLocaleLowerCase()}:${String(mod.modId || "").trim()}`;
-      const status = value.status === "unreviewed" ? "unreviewed" : String(mod.status || "reviewed");
-      journalModStatuses.set(modKey, status);
-    }
-  }
-
-  const journalBlockedIndex = createBackgroundAuthorIndex(journalBlocked);
-  const journalReviewedIndex = createBackgroundAuthorIndex(journalReviewed);
-  const journalIncludedIndex = createBackgroundAuthorIndex(journalIncluded);
-  const blockedAuthors = [
-    ...(Array.isArray(stored.blockedAuthors) ? stored.blockedAuthors : []).filter(author =>
-      !backgroundAuthorIndexHas(journalReviewedIndex, author) && !backgroundAuthorIndexHas(journalIncludedIndex, author)
-    ),
-    ...journalBlocked
-  ].filter(author => !backgroundAuthorIndexHas(journalIncludedIndex, author));
-  const blockedIndex = createBackgroundAuthorIndex(blockedAuthors);
-  const reviewedAuthors = [
-    ...(Array.isArray(stored.reviewedAuthors) ? stored.reviewedAuthors : []).filter(author =>
-      !backgroundAuthorIndexHas(journalBlockedIndex, author) && !backgroundAuthorIndexHas(journalIncludedIndex, author)
-    ),
-    ...journalReviewed
-  ].filter(author =>
-    !backgroundAuthorIndexHas(blockedIndex, author) && !backgroundAuthorIndexHas(journalIncludedIndex, author)
-  );
-  const reviewedIndex = createBackgroundAuthorIndex(reviewedAuthors);
+  const localState = Core.stateFromStorage(stored);
+  const blockedIndex = createBackgroundAuthorIndex(localState.blockedAuthors);
   const modStatuses = new Map();
-  for (const mod of Array.isArray(stored.modDecisions) ? stored.modDecisions : []) {
+  for (const mod of localState.modDecisions) {
     const key = `${String(mod.game || "unknown").trim().toLocaleLowerCase()}:${String(mod.modId || "").trim()}`;
-    modStatuses.set(key, String(mod.status || "reviewed"));
+    const status = String(mod.status || "").toLocaleLowerCase();
+    modStatuses.set(key, status === "skip" ? "skip" : "keep");
   }
-  for (const [key, status] of journalModStatuses) {
-    if (status === "unreviewed") modStatuses.delete(key);
-    else modStatuses.set(key, status);
-  }
-  return { blockedIndex, reviewedIndex, modStatuses };
+  return { blockedIndex, modStatuses };
 }
 
 function backgroundModStatus(snapshot, mod) {
@@ -338,10 +302,9 @@ async function fetchCuratedBatch(request, sender) {
         const node = sourceNodes[index];
         const mod = ApiCore.normaliseApiMod(node, request.gameDomainName);
         const blocked = backgroundAuthorIndexHas(filterSnapshot.blockedIndex, mod.author);
-        const reviewed = backgroundAuthorIndexHas(filterSnapshot.reviewedIndex, mod.author);
         const modStatus = backgroundModStatus(filterSnapshot, mod);
-        const modVisible = !modStatus || (request.showSkipped && modStatus === "skip");
-        if ((request.showBlocked || !blocked) && (request.showHidden || !reviewed) && modVisible) {
+        const modVisible = !modStatus || (request.showSkipped && modStatus === "skip") || (request.showKept && modStatus === "keep");
+        if ((request.showBlocked || !blocked) && modVisible) {
           collected.push(node);
         }
       }
@@ -499,6 +462,123 @@ async function fetchCategoryCounts(request) {
   return { ok: true, categoryCounts };
 }
 
+const LEGACY_AUTHOR_BATCH_SIZE = 20;
+
+async function graphQlRequest(query, variables, apiKey) {
+  const response = await timedFetch(GRAPHQL_URL, {
+    method: "POST",
+    headers: apiHeaders(apiKey),
+    body: JSON.stringify({ query, variables: variables || {} })
+  });
+  if (response.status === 429) throw new Error("Nexus rate-limited the Keep-protection repair. Try again after the API allowance resets.");
+  if (!response.ok) throw new Error(`Nexus API request failed (${response.status}).`);
+  const payload = await response.json();
+  if (payload.errors && payload.errors.length) throw new Error(payload.errors[0].message || "Nexus returned a GraphQL error.");
+  return payload.data || {};
+}
+
+async function gameIdForDomain(domainName, apiKey) {
+  const data = await graphQlRequest(
+    "query keepProtectionGame($domain: String!) { game(domainName: $domain) { id } }",
+    { domain: domainName },
+    apiKey
+  );
+  const gameId = Number.parseInt(data.game && data.game.id, 10);
+  return Number.isSafeInteger(gameId) && gameId > 0 ? gameId : 0;
+}
+
+async function fetchLegacyModAuthors(decisions, apiKey) {
+  const found = new Map();
+  const failures = [];
+  const byGame = new Map();
+  for (const decision of decisions) {
+    const game = String(decision.game || "").trim().toLocaleLowerCase();
+    const modId = Number.parseInt(decision.modId, 10);
+    if (!/^[a-z0-9-]+$/.test(game) || !Number.isSafeInteger(modId) || modId <= 0) continue;
+    if (!byGame.has(game)) byGame.set(game, []);
+    byGame.get(game).push({ decision, modId });
+  }
+
+  for (const [game, entries] of byGame) {
+    try {
+      const gameId = await gameIdForDomain(game, apiKey);
+      if (!gameId) throw new Error(`Nexus did not resolve the game ${game}.`);
+      for (let offset = 0; offset < entries.length; offset += LEGACY_AUTHOR_BATCH_SIZE) {
+        const batch = entries.slice(offset, offset + LEGACY_AUTHOR_BATCH_SIZE);
+        const ids = batch.map(item => `{gameId: ${gameId}, modId: ${item.modId}}`).join(", ");
+        const query = `query keepProtectionAuthors { legacyMods(ids: [${ids}]) { nodes { modId author uploader { memberId name } } } }`;
+        const data = await graphQlRequest(query, {}, apiKey);
+        const nodes = data.legacyMods && Array.isArray(data.legacyMods.nodes) ? data.legacyMods.nodes : [];
+        for (const node of nodes) {
+          const modId = String(node && node.modId || "").trim();
+          const uploader = node && node.uploader || {};
+          const username = String(uploader.name || node && node.author || "").trim();
+          const userId = String(uploader.memberId || "").trim();
+          if (!modId || (!username && !userId)) continue;
+          found.set(`${game}:${modId}`, { username, userId });
+        }
+        if (offset + LEGACY_AUTHOR_BATCH_SIZE < entries.length) {
+          await new Promise(resolve => setTimeout(resolve, 75));
+        }
+      }
+    } catch (error) {
+      failures.push(String(error && error.message || error));
+    }
+  }
+  return { found, failures };
+}
+
+async function reconcileKeepProtection() {
+  const stored = combineLocalStorageSnapshot(await browser.storage.local.get(null));
+  const rawBlockedCount = Array.isArray(stored.blockedAuthors) ? stored.blockedAuthors.length : 0;
+  let state = Core.stateFromStorage(stored);
+  const missing = state.modDecisions.filter(decision =>
+    decision.status === "keep" && !decision.author && !decision.authorUserId
+  );
+  let resolved = 0;
+  let failures = [];
+
+  if (missing.length) {
+    const apiKey = await readApiKey();
+    if (apiKey) {
+      const lookup = await fetchLegacyModAuthors(missing, apiKey);
+      failures = lookup.failures;
+      const enriched = state.modDecisions.map(decision => {
+        if (decision.status !== "keep" || decision.author || decision.authorUserId) return decision;
+        const author = lookup.found.get(`${decision.game}:${decision.modId}`);
+        if (!author) return decision;
+        resolved += 1;
+        return {
+          ...decision,
+          author: author.username,
+          authorUserId: author.userId,
+          authorProfileUrl: author.userId
+            ? `https://www.nexusmods.com/users/${encodeURIComponent(author.userId)}?tab=user+files`
+            : author.username
+              ? `https://www.nexusmods.com/profile/${encodeURIComponent(author.username)}/mods`
+              : ""
+        };
+      });
+      state = Core.normaliseState({ ...state, modDecisions: enriched });
+    } else {
+      failures = ["No Nexus API key is configured for older Keep records without author metadata."];
+    }
+  }
+
+  const report = {
+    schemaVersion: Core.SCHEMA_VERSION,
+    completedAt: new Date().toISOString(),
+    removedExcludedAuthors: Math.max(0, rawBlockedCount - state.blockedAuthors.length),
+    enrichedKeepDecisions: resolved,
+    unresolvedKeepDecisions: state.modDecisions.filter(decision =>
+      decision.status === "keep" && !decision.author && !decision.authorUserId
+    ).length,
+    failures: failures.slice(0, 3)
+  };
+  await browser.storage.local.set({ ...state, keepProtectionReconciliation: report });
+  return { ok: failures.length === 0, ...report, error: failures[0] || "" };
+}
+
 function openCatalog() {
   return browser.tabs.create({ url: browser.runtime.getURL("src/catalog.html") });
 }
@@ -534,7 +614,7 @@ function persistLocalDelta(message) {
   const safeValue = key.startsWith(AUTHOR_DECISION_PREFIX)
     ? {
         kind: "author",
-        status: value.status === "reviewed" ? "reviewed" : (value.status === "included" ? "included" : "blocked"),
+        status: value.status === "included" || value.status === "reviewed" ? "included" : "blocked",
         author: {
           username: String(value.author && value.author.username || ""),
           userId: String(value.author && value.author.userId || ""),
@@ -621,7 +701,7 @@ function queueManageOperation(message) {
   const type = String(message && message.entryType || "");
   const operation = String(message && message.operation || "");
   const entry = message && message.entry;
-  if (!["author", "reviewed-author", "mod"].includes(type) || !["remove", "restore"].includes(operation) || !entry || typeof entry !== "object") {
+  if (!["author", "mod"].includes(type) || !["remove", "restore"].includes(operation) || !entry || typeof entry !== "object") {
     return { ok: false, error: "Invalid Manage operation." };
   }
   const key = manageEntryKey(type, entry);
@@ -641,10 +721,9 @@ async function flushManageOperations() {
     return;
   }
   try {
-    const stored = await browser.storage.local.get(["blockedAuthors", "reviewedAuthors", "modDecisions"]);
+    const stored = await browser.storage.local.get(["blockedAuthors", "modDecisions"]);
     const lists = {
       author: Array.isArray(stored.blockedAuthors) ? stored.blockedAuthors : [],
-      "reviewed-author": Array.isArray(stored.reviewedAuthors) ? stored.reviewedAuthors : [],
       mod: Array.isArray(stored.modDecisions) ? stored.modDecisions : []
     };
     const changed = new Set();
@@ -664,7 +743,6 @@ async function flushManageOperations() {
     }
     const update = { recoveryEntry };
     if (changed.has("author")) update.blockedAuthors = lists.author;
-    if (changed.has("reviewed-author")) update.reviewedAuthors = lists["reviewed-author"];
     if (changed.has("mod")) update.modDecisions = lists.mod;
     await browser.storage.local.set(update);
   } catch (error) {
@@ -683,9 +761,10 @@ async function flushManageOperations() {
 // upgrade-insecure-requests; the page CSP blocks the content-script route.
 // A page report arms decision polling; polling disarms after 30 idle minutes.
 const RELAY_BASE = "http://127.0.0.1:38492";
+const RELAY_ALARM = "nlc-curation-delivery";
 const RELAY_POLL_MS = 3000;
 const RELAY_IDLE_CUTOFF_MS = 30 * 60 * 1000;
-const RELAY_VALID_DECISIONS = new Set(["keep", "trim", "skip", "unreviewed"]);
+const RELAY_VALID_DECISIONS = new Set(["keep", "trim", "maybe", "skip", "unreviewed"]);
 let relayBackoffUntil = 0;
 let relayPollTimer = null;
 let relayLastActivity = 0;
@@ -701,14 +780,73 @@ async function relayFetch(path, options) {
   }
 }
 
-async function pollRelayDecisions() {
+let relayPollInFlight = null;
+function pollRelayDecisions() {
+  if (relayPollInFlight) return relayPollInFlight;
+  relayPollInFlight = performRelayPoll().finally(() => { relayPollInFlight = null; });
+  return relayPollInFlight;
+}
+
+async function performRelayPoll() {
   const response = await relayFetch("/decisions", { method: "GET" });
   if (!response) return { ok: false, applied: 0 };
   let decisions;
   try { decisions = await response.json(); } catch (_error) { return { ok: true, applied: 0 }; }
   if (!Array.isArray(decisions)) return { ok: true, applied: 0 };
   await applyRelayDecisionList(decisions);
-  return { ok: true, applied: decisions.length };
+  const authors = await pollRelayAuthorDecisions();
+  return { ok: true, applied: decisions.length, authorApplied: authors.applied || 0 };
+}
+
+// MV3 event pages suspend their timers. Delivery must not depend on a visible
+// Nexus content script: the internal catalogue, a background tab or a restored
+// session may never send that heartbeat. Persisted API events wake this page.
+async function initialiseRelayDelivery() {
+  if (browser.alarms && browser.alarms.create) {
+    await browser.alarms.create(RELAY_ALARM, { delayInMinutes: 1, periodInMinutes: 1 });
+  }
+  return pollRelayDecisions();
+}
+
+// Separate durable queue: old extensions must never consume/drop author rows
+// as unknown mod decisions. Acknowledge only after storage.local.set resolves.
+async function pollRelayAuthorDecisions() {
+  const headers = { "X-NLC-Author-Relay": "1" };
+  const response = await relayFetch("/author-decisions", { method: "GET", headers });
+  if (!response) return { ok: false, applied: 0 };
+  const batch = await response.json();
+  if (!batch || !/^[a-f0-9]{64}$/.test(String(batch.batchId || "")) || !Array.isArray(batch.decisions)) {
+    return { ok: true, applied: 0 };
+  }
+  const stored = combineLocalStorageSnapshot(await browser.storage.local.get(null));
+  const state = Core.stateFromStorage(stored);
+  const writes = [];
+  let protectedCount = 0;
+  for (const decision of batch.decisions) {
+    const input = decision && decision.author;
+    const userId = String(input && input.userId || "").trim();
+    const username = String(input && input.username || "").trim();
+    const queuedAt = Date.parse(decision && decision.queuedAt || "");
+    if (!/^[1-9]\d*$/.test(userId) || !username || username.length > 200 || !Number.isFinite(queuedAt) || decision.status !== "blocked") continue;
+    const author = { username, userId, addedAt: new Date(queuedAt).toISOString(), sourceUrl: `https://www.nexusmods.com/users/${userId}` };
+    const key = Core.authorDecisionStorageKey(author);
+    const protectedJournal = Object.entries(stored).some(([entryKey, value]) =>
+      entryKey.startsWith(AUTHOR_DECISION_PREFIX) && value && Core.authorsMatch(value.author, author) &&
+      (["included", "reviewed"].includes(value.status) || Date.parse(value.author && value.author.addedAt || "") > queuedAt)
+    );
+    if (protectedJournal || Core.authorHasKeptMod(state, author)) {
+      protectedCount += 1;
+      continue;
+    }
+    writes.push(persistLocalDelta({ key, value: { kind: "author", status: "blocked", author, sourceId: "author-curation-relay" } }));
+  }
+  const results = await Promise.all(writes);
+  if (results.some(result => !result.ok)) return { ok: false, applied: 0 };
+  const ack = await relayFetch("/author-decisions/ack", {
+    method: "POST", headers: { ...headers, "Content-Type": "application/json" },
+    body: JSON.stringify({ batchId: batch.batchId, applied: results.length, protected: protectedCount })
+  });
+  return { ok: Boolean(ack), applied: results.length, protected: protectedCount };
 }
 
 function armRelayPolling() {
@@ -731,8 +869,9 @@ async function applyRelayDecisionList(decisions) {
   const writes = [];
   for (const decision of decisions) {
     const mod = decision && decision.mod;
-    const status = String(decision && decision.status || "");
-    if (!mod || !mod.modId || !RELAY_VALID_DECISIONS.has(status)) continue;
+    const requestedStatus = String(decision && decision.status || "").toLocaleLowerCase();
+    if (!mod || !mod.modId || !RELAY_VALID_DECISIONS.has(requestedStatus)) continue;
+    const status = requestedStatus === "trim" || requestedStatus === "maybe" ? "keep" : requestedStatus;
     const game = String(mod.game || "skyrimspecialedition").trim().toLocaleLowerCase();
     const key = "nlcModDecision:" + encodeURIComponent(`${game}:${String(mod.modId).trim()}`);
     const payload = { ...mod, game };
@@ -781,6 +920,7 @@ function handleRuntimeMessage(message, sender) {
   if (message && message.type === "nexus-api-filter-stats") return fetchFilterStats(message.request);
   if (message && message.type === "nexus-api-language-counts") return fetchLanguageCounts(message.request);
   if (message && message.type === "nexus-api-category-counts") return fetchCategoryCounts(message.request);
+  if (message && message.type === "reconcile-keep-protection") return reconcileKeepProtection();
   return undefined;
 }
 
@@ -788,6 +928,24 @@ function handleRuntimeMessage(message, sender) {
 // can never leave extension pages without a receiving background handler.
 browser.runtime.onMessage.addListener(handleRuntimeMessage);
 browser.action.onClicked.addListener(openCatalog);
+
+if (browser.runtime.onInstalled && browser.runtime.onInstalled.addListener) {
+  browser.runtime.onInstalled.addListener(() => {
+    reconcileKeepProtection().catch(error => console.error("Nexus Local Curator could not reconcile Keep protection", error));
+    initialiseRelayDelivery().catch(error => console.error("Nexus Local Curator relay startup failed", error));
+  });
+}
+
+if (browser.runtime.onStartup && browser.runtime.onStartup.addListener) {
+  browser.runtime.onStartup.addListener(() => initialiseRelayDelivery().catch(error => console.error("Nexus Local Curator relay startup failed", error)));
+}
+
+if (browser.alarms && browser.alarms.onAlarm) {
+  browser.alarms.onAlarm.addListener(alarm => {
+    if (alarm.name === RELAY_ALARM) return pollRelayDecisions().catch(error => console.error("Nexus Local Curator relay delivery failed", error));
+    return undefined;
+  });
+}
 
 if (browser.tabs && browser.tabs.onRemoved) {
   browser.tabs.onRemoved.addListener(tabId => {

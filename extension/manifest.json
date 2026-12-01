@@ -1,10 +1,11 @@
 {
   "manifest_version": 3,
   "name": "Nexus Local Curator",
-  "version": "0.14.6",
-  "description": "Hide Nexus Mods authors locally and browse an API-powered catalogue containing only unreviewed results.",
+  "version": "0.16.2",
+  "description": "Exclude Nexus Mods authors locally and curate individual mods with Keep and Skip decisions.",
   "permissions": [
-    "storage"
+    "storage",
+    "alarms"
   ],
   "host_permissions": [
     "https://www.nexusmods.com/*",
@@ -14,6 +15,7 @@
   "background": {
     "scripts": [
       "src/api-core.js",
+      "src/shared.js",
       "src/background.js"
     ]
   },

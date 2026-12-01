@@ -33,7 +33,7 @@ test("migrates the prototype string arrays", () => {
     blockedAuthors: ["Alice", "alice", "Bob"],
     blockedMods: ["https://www.nexusmods.com/skyrimspecialedition/mods/12", "34"]
   });
-  assert.equal(state.schemaVersion, 4);
+  assert.equal(state.schemaVersion, 6);
   assert.equal(state.blockedAuthors.length, 2);
   assert.equal(state.modDecisions.length, 2);
   assert.equal(state.modDecisions.find(item => item.modId === "12").status, "skip");
@@ -75,7 +75,7 @@ test("replays per-author and per-mod storage decisions over the legacy arrays", 
   const state = Core.stateFromStorage(stored);
   assert.equal(Core.isAuthorBlocked(state, blocked), true);
   assert.equal(Core.isAuthorBlocked(state, reviewed), false);
-  assert.equal(Core.isAuthorReviewed(state, reviewed), true);
+  assert.equal(state.reviewedAuthors.length, 0);
   assert.equal(Core.decisionFor(state, mod).status, "keep");
 });
 
@@ -95,7 +95,7 @@ test("an unreviewed journal decision clears an accidental Keep", () => {
   assert.equal(Core.decisionFor(state, other).status, "keep");
 });
 
-test("an included journal decision clears legacy blocked or hidden author entries", () => {
+test("included decisions and retired hidden-author data never suppress authors", () => {
   const included = { username: "RestoredAuthor", userId: "30" };
   const stored = {
     schemaVersion: Core.SCHEMA_VERSION,
@@ -110,17 +110,43 @@ test("an included journal decision clears legacy blocked or hidden author entrie
   };
   const state = Core.stateFromStorage(stored);
   assert.equal(Core.isAuthorBlocked(state, included), false);
-  assert.equal(Core.isAuthorReviewed(state, { username: "HiddenLegacy", userId: "40" }), false);
+  assert.equal(state.reviewedAuthors.length, 0);
 });
 
-test("keeps reviewed and excluded authors in separate, mutually exclusive lists", () => {
-  let state = Core.reviewAuthor(Core.defaultState(), { username: "Alice", userId: "10" }, "manual");
-  assert.equal(Core.isAuthorReviewed(state, { username: "ALICE" }), true);
-  assert.equal(Core.isAuthorBlocked(state, { username: "Alice" }), false);
+test("Keep always wins over Exclude and protects the author from future exclusion", () => {
+  const author = { username: "ProtectedAuthor", userId: "99" };
+  const keptMod = {
+    game: "skyrimspecialedition",
+    modId: "42",
+    title: "Protected Mod",
+    author
+  };
 
-  state = Core.blockAuthor(state, { username: "Alice", userId: "10" }, "manual");
-  assert.equal(Core.isAuthorReviewed(state, { username: "Alice" }), false);
+  let state = Core.blockAuthor(Core.defaultState(), author, "manual");
+  assert.equal(Core.isAuthorBlocked(state, author), true);
+  state = Core.setDecision(state, keptMod, "keep");
+  assert.equal(Core.isAuthorBlocked(state, author), false);
+  assert.equal(Core.authorHasKeptMod(state, author), true);
+  assert.equal(state.modDecisions[0].authorUserId, "99");
+
+  state = Core.blockAuthor(state, author, "manual");
+  assert.equal(Core.isAuthorBlocked(state, author), false);
+
+  const conflicted = Core.normaliseState({
+    blockedAuthors: [author],
+    modDecisions: [{ ...keptMod, author: "ProtectedAuthor", authorUserId: "99", status: "keep" }]
+  });
+  assert.equal(Core.isAuthorBlocked(conflicted, author), false);
+});
+
+test("retires the legacy hidden-author list without changing excluded authors", () => {
+  const state = Core.normaliseState({
+    blockedAuthors: [{ username: "Alice", userId: "10" }],
+    reviewedAuthors: [{ username: "HiddenLegacy", userId: "20" }]
+  });
   assert.equal(Core.isAuthorBlocked(state, { username: "Alice" }), true);
+  assert.equal(Core.isAuthorBlocked(state, { username: "HiddenLegacy" }), false);
+  assert.equal(state.reviewedAuthors.length, 0);
 });
 
 test("CSV export and import preserve quoted values and decisions", () => {
@@ -129,19 +155,19 @@ test("CSV export and import preserve quoted values and decisions", () => {
     game: "skyrimspecialedition",
     modId: "55",
     title: "A Mod, Revised",
-    author: { username: "Author" },
+    author: { username: "Author", userId: "123" },
     sourceUrl: "https://www.nexusmods.com/skyrimspecialedition/mods/55"
   }, "keep");
-  state = Core.reviewAuthor(state, { username: "ReviewedAuthor", userId: "88" }, "manual");
   const restored = Core.csvToState(Core.stateToCsv(state));
   assert.equal(restored.blockedAuthors[0].username, 'Comma, "Name"');
   assert.equal(restored.modDecisions[0].title, "A Mod, Revised");
   assert.equal(restored.modDecisions[0].author, "Author");
+  assert.equal(restored.modDecisions[0].authorUserId, "123");
   assert.equal(restored.modDecisions[0].status, "keep");
-  assert.equal(restored.reviewedAuthors[0].username, "ReviewedAuthor");
+  assert.equal(restored.reviewedAuthors.length, 0);
 });
 
-test("trim is a saved status of its own and survives CSV and JSON round trips", () => {
+test("legacy Trim and Maybe decisions migrate to Keep", () => {
   const mod = {
     game: "skyrimspecialedition",
     modId: "77",
@@ -149,19 +175,18 @@ test("trim is a saved status of its own and survives CSV and JSON round trips", 
     author: { username: "Author" },
     sourceUrl: "https://www.nexusmods.com/skyrimspecialedition/mods/77"
   };
-  assert.equal(Core.VALID_STATUSES.has("trim"), true);
-  const state = Core.setDecision(Core.defaultState(), mod, "trim");
-  assert.equal(Core.decisionFor(state, mod).status, "trim");
+  assert.equal(Core.VALID_STATUSES.has("trim"), false);
+  const fromJson = Core.normaliseState({ modDecisions: [{ ...mod, status: "trim" }] });
+  assert.equal(Core.decisionFor(fromJson, mod).status, "keep");
 
-  const fromCsv = Core.csvToState(Core.stateToCsv(state));
-  assert.equal(Core.decisionFor(fromCsv, mod).status, "trim");
+  const csv = "record_type,username,user_id,game,mod_id,status,title,author,added_at,source_url\r\n" +
+    "mod_decision,,,skyrimspecialedition,77,maybe,Partly Useful Mod,Author,,https://www.nexusmods.com/skyrimspecialedition/mods/77\r\n";
+  const fromCsv = Core.csvToState(csv);
+  assert.equal(Core.decisionFor(fromCsv, mod).status, "keep");
   assert.equal(Core.decisionFor(fromCsv, mod).title, "Partly Useful Mod");
-
-  const fromJson = Core.normaliseState(JSON.parse(JSON.stringify(state)));
-  assert.equal(Core.decisionFor(fromJson, mod).status, "trim");
 });
 
-test("trim journal rows replay without being coerced to another status", () => {
+test("legacy Trim journal rows migrate to Keep and can still be cleared", () => {
   const trimmed = { game: "skyrimspecialedition", modId: "78", status: "trim", title: "Trimmed Mod" };
   const state = Core.stateFromStorage({
     schemaVersion: Core.SCHEMA_VERSION,
@@ -170,7 +195,7 @@ test("trim journal rows replay without being coerced to another status", () => {
     modDecisions: [],
     [Core.modDecisionStorageKey(trimmed)]: { kind: "mod", status: "reviewed", mod: trimmed }
   });
-  assert.equal(Core.decisionFor(state, trimmed).status, "trim");
+  assert.equal(Core.decisionFor(state, trimmed).status, "keep");
 
   const cleared = Core.stateFromStorage({
     schemaVersion: Core.SCHEMA_VERSION,

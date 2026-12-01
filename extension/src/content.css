@@ -357,11 +357,6 @@ body.nlc-curated-active [data-e2eid="result-count"] {
   background: rgb(128 22 22 / 28%);
 }
 
-.nlc-tracking-hidden {
-  color: #e5b85c;
-  background: rgb(120 84 15 / 25%);
-}
-
 .nlc-tracking-good {
   color: #72d59a;
   background: rgb(24 112 60 / 24%);

@@ -20,16 +20,21 @@ Endpoints
 
 Files in the spool: relay.log (rotated at 1 MB), relay.pid.
 """
-import json, os, socket, sys, time
+import hashlib, json, os, re, socket, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from author_queue import locked, QueueBusy
 
 PORT = 38492
 SPOOL = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
     os.environ.get("TEMP", "."), "nlc-relay")
 os.makedirs(SPOOL, exist_ok=True)
 PAGE_LATEST = os.path.join(SPOOL, "page-latest.json")
+EXPORT_LATEST = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                             "exports", "latest-page.json")
 PAGE_LOG = os.path.join(SPOOL, "pages.log.jsonl")
 PENDING = os.path.join(SPOOL, "decisions-pending.json")
+AUTHOR_PENDING = os.path.join(SPOOL, "author-decisions-pending.json")
+AUTHOR_QUEUE_LOCK = threading.Lock()
 LOG = os.path.join(SPOOL, "relay.log")
 PIDFILE = os.path.join(SPOOL, "relay.pid")
 LAST_SIG = [""]
@@ -99,9 +104,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
+        # Never expose the private author list through permissive website CORS.
+        origin = self.headers.get("Origin", "")
+        author_route = self.path.startswith("/author-decisions")
+        if not author_route:
+            self.send_header("Access-Control-Allow-Origin", "*")
+        elif re.fullmatch(r"moz-extension://[a-f0-9-]+", origin):
+            self.send_header("Access-Control-Allow-Origin", origin)
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-NLC-Author-Relay")
         self.end_headers()
         if body:
             self.wfile.write(body)
@@ -121,6 +133,21 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
     def _post(self):
+        if self.path == "/author-decisions/ack":
+            if not self._author_client():
+                return self._reply(403)
+            length = int(self.headers.get("Content-Length") or 0)
+            if not 0 < length <= 1024:
+                return self._reply(400)
+            try:
+                acknowledgement = json.loads(self.rfile.read(length))
+            except (ValueError, TypeError):
+                return self._reply(400)
+            try:
+                with AUTHOR_QUEUE_LOCK, locked(AUTHOR_PENDING):
+                    return self._ack_author_queue(acknowledgement)
+            except QueueBusy:
+                return self._reply(409)
         if self.path != "/page":
             return self._reply(404)
         length = int(self.headers.get("Content-Length") or 0)
@@ -134,19 +161,39 @@ class Handler(BaseHTTPRequestHandler):
         page["receivedAt"] = time.strftime("%Y-%m-%dT%H:%M:%S")
         sig = str(page.get("url", "")) + "|" + ",".join(
             "%s:%s" % (m.get("modId"), m.get("decision")) for m in page.get("mods") or [])
+        # Every click refreshes the latest export, including repeat clicks on
+        # the same page. Keep the spool copy for existing review tools.
+        for destination in (PAGE_LATEST, EXPORT_LATEST):
+            os.makedirs(os.path.dirname(destination), exist_ok=True)
+            tmp = destination + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(page, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, destination)
+        STATS["last_page_at"] = page["receivedAt"]
         if sig != LAST_SIG[0]:
             LAST_SIG[0] = sig
-            tmp = PAGE_LATEST + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(page, f, ensure_ascii=False)
-            os.replace(tmp, PAGE_LATEST)
             with open(PAGE_LOG, "a", encoding="utf-8") as f:
                 f.write(json.dumps(page, ensure_ascii=False) + "\n")
             STATS["pages"] += 1
-            STATS["last_page_at"] = page["receivedAt"]
             log(f"[page] {len(page.get('mods') or [])} mods  {page.get('url','')[:100]}")
         # Pending decisions are served only via GET /decisions: piggybacking on
         # this response would be silently discarded by extensions before 0.14.3.
+        return self._reply(204)
+
+    def _ack_author_queue(self, acknowledgement):
+        if not isinstance(acknowledgement, dict):
+            return self._reply(400)
+        if not os.path.exists(AUTHOR_PENDING):
+            return self._reply(409)
+        with open(AUTHOR_PENDING, "rb") as f:
+            raw = f.read()
+        if acknowledgement.get("batchId") != hashlib.sha256(raw).hexdigest():
+            return self._reply(409)
+        destination = os.path.join(SPOOL, "author-decisions-applied-" + time.strftime("%Y%m%d-%H%M%S") + "-" + acknowledgement["batchId"][:12] + ".json")
+        os.replace(AUTHOR_PENDING, destination)
+        with open(destination + ".ack.json", "w", encoding="utf-8") as f:
+            json.dump({"receivedAt": time.strftime("%Y-%m-%dT%H:%M:%S"), **acknowledgement}, f)
+        log("[author-decisions] browser acknowledged durable local storage")
         return self._reply(204)
 
     def do_GET(self):
@@ -161,6 +208,19 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
     def _get(self):
+        if self.path == "/author-decisions":
+            if not self._author_client():
+                return self._reply(403)
+            with AUTHOR_QUEUE_LOCK:
+                if not os.path.exists(AUTHOR_PENDING):
+                    return self._reply(200, b'{"decisions": []}')
+                with open(AUTHOR_PENDING, "rb") as f:
+                    raw = f.read()
+                decisions = json.loads(raw)
+                if not isinstance(decisions, list):
+                    return self._reply(500)
+                body = {"batchId": hashlib.sha256(raw).hexdigest(), "decisions": decisions}
+            return self._reply(200, json.dumps(body).encode("utf-8"))
         if self.path == "/ping":
             return self._reply(200, b'{"ok": true}')
         if self.path == "/health":
@@ -168,6 +228,8 @@ class Handler(BaseHTTPRequestHandler):
                     "started": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(STARTED)),
                     "uptime_s": int(time.time() - STARTED),
                     "pending": os.path.exists(PENDING),
+                    "author_pending": os.path.exists(AUTHOR_PENDING),
+                    "author_protocol": 1,
                     "page_latest": page_summary(), **STATS}
             return self._reply(200, json.dumps(body).encode("utf-8"))
         if self.path != "/decisions":
@@ -180,6 +242,13 @@ class Handler(BaseHTTPRequestHandler):
         STATS["last_decisions_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
         log(f"[decisions] served {n}")
         return self._reply(200, body)
+
+    def _author_client(self):
+        # Browser pages cannot forge Origin, and cannot send our custom header
+        # cross-origin without a preflight that receives no website CORS grant.
+        origin = self.headers.get("Origin", "")
+        return self.headers.get("X-NLC-Author-Relay") == "1" and (
+            not origin or bool(re.fullmatch(r"moz-extension://[a-f0-9-]+", origin)))
 
 
 class Server(ThreadingHTTPServer):

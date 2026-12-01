@@ -1,8 +1,8 @@
 {
   "name": "nexus-local-curator",
-  "version": "0.14.6",
+  "version": "0.16.2",
   "private": true,
-  "description": "A Firefox-first author filter and API-powered curated catalogue for Nexus Mods.",
+  "description": "A Firefox-first excluded-author filter and Keep/Skip catalogue for Nexus Mods.",
   "engines": {
     "node": "^24.15.0"
   },

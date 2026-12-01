@@ -4,7 +4,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const ApiCore = require("../extension/src/api-core.js");
 
-test("builds one API request containing all author and reviewed-mod exclusions", () => {
+test("builds one API request containing excluded authors and decided mods only", () => {
   const variables = ApiCore.buildModsVariables({
     gameDomainName: "SkyrimSpecialEdition",
     sort: "downloads",
@@ -30,12 +30,10 @@ test("builds one API request containing all author and reviewed-mod exclusions",
   assert.deepEqual(variables.facets, { languageName: [], categoryName: [] });
   assert.deepEqual(variables.filter.gameDomainName, [{ value: "skyrimspecialedition", op: "EQUALS" }]);
   assert.deepEqual(variables.filter.uploaderId, [
-    { value: "10", op: "NOT_EQUALS" },
-    { value: "20", op: "NOT_EQUALS" }
+    { value: "10", op: "NOT_EQUALS" }
   ]);
   assert.deepEqual(variables.filter.uploader, [
-    { value: "BlockedByName", op: "NOT_EQUALS" },
-    { value: "blockedbyname", op: "NOT_EQUALS" }
+    { value: "BlockedByName", op: "NOT_EQUALS" }
   ]);
   assert.deepEqual(variables.filter.modId, [
     { value: "100", op: "NOT_EQUALS" },
@@ -43,6 +41,7 @@ test("builds one API request containing all author and reviewed-mod exclusions",
   ]);
   assert.equal(variables.baseFilter.uploaderId, undefined);
   assert.deepEqual(variables.excludedOnlyFilter.uploaderId, [{ value: "10", op: "NOT_EQUALS" }]);
+  assert.deepEqual(variables.filter, variables.excludedOnlyFilter);
   assert.deepEqual(variables.sort, [{ downloads: { direction: "DESC" } }]);
 });
 

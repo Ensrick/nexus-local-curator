@@ -1,8 +1,8 @@
 (function initialiseNexusCuratorCore(root) {
   "use strict";
 
-  const SCHEMA_VERSION = 4;
-  const VALID_STATUSES = new Set(["keep", "trim", "maybe", "skip"]);
+  const SCHEMA_VERSION = 6;
+  const VALID_STATUSES = new Set(["keep", "skip"]);
   const AUTHOR_DECISION_PREFIX = "nlcAuthorDecision:";
   const MOD_DECISION_PREFIX = "nlcModDecision:";
 
@@ -82,7 +82,7 @@
 
   function readModTile(tile) {
     if (!tile || typeof tile.querySelector !== "function") return null;
-    const titleLink = tile.querySelector('a[data-e2eid="mod-tile-title"], a[href*="/mods/"]');
+    const titleLink = tile.querySelector('a[data-e2eid="mod-tile-title"]') || tile.querySelector('a[href*="/mods/"]');
     const authorLink = tile.querySelector('a[data-e2eid="user-link"], a[href*="/profile/"]');
     if (!titleLink) return null;
 
@@ -132,13 +132,17 @@
 
   function normaliseDecision(value) {
     const input = value || {};
-    const status = VALID_STATUSES.has(input.status) ? input.status : "skip";
+    const inputAuthor = input.author && typeof input.author === "object" ? input.author : {};
+    const legacyStatus = String(input.status || "").toLocaleLowerCase();
+    const status = legacyStatus === "skip" ? "skip" : (legacyStatus === "keep" || legacyStatus === "trim" || legacyStatus === "maybe" ? "keep" : "skip");
     const parsed = parseModUrl(input.sourceUrl || "") || {};
     const decision = {
       game: String(input.game || parsed.game || "unknown").trim().toLocaleLowerCase(),
       modId: String(input.modId || parsed.modId || "").trim(),
       title: cleanUsername(input.title),
-      author: cleanUsername(input.author),
+      author: cleanUsername(typeof input.author === "string" ? input.author : inputAuthor.username),
+      authorUserId: String(input.authorUserId || inputAuthor.userId || "").trim(),
+      authorProfileUrl: String(input.authorProfileUrl || inputAuthor.profileUrl || ""),
       status,
       addedAt: input.addedAt || new Date().toISOString(),
       sourceUrl: String(input.sourceUrl || parsed.sourceUrl || "")
@@ -163,11 +167,9 @@
       (Array.isArray(source.blockedAuthors) ? source.blockedAuthors : []).map(normaliseAuthor).filter(a => a.username || a.userId),
       authorKey
     );
-    const blockedAuthorIndex = createAuthorIndex(state.blockedAuthors);
-    state.reviewedAuthors = dedupeBy(
-      (Array.isArray(source.reviewedAuthors) ? source.reviewedAuthors : []).map(normaliseAuthor).filter(a => a.username || a.userId),
-      authorKey
-    ).filter(author => !authorIndexHas(blockedAuthorIndex, author));
+    // reviewedAuthors was the retired author-level Hide list. Keep the empty
+    // field for old backups, but never use it to suppress newly uploaded mods.
+    state.reviewedAuthors = [];
 
     const decisions = Array.isArray(source.modDecisions) ? source.modDecisions.map(normaliseDecision) : [];
     for (const oldValue of Array.isArray(source.blockedMods) ? source.blockedMods : []) {
@@ -178,6 +180,8 @@
       }
     }
     state.modDecisions = dedupeBy(decisions.filter(d => d.modId), d => d.key);
+    const keptAuthors = createKeptAuthorIndex(state);
+    state.blockedAuthors = state.blockedAuthors.filter(author => !authorIndexHas(keptAuthors, author));
     state.settings = {
       ...state.settings,
       ...(source.settings && typeof source.settings === "object" ? source.settings : {})
@@ -192,7 +196,6 @@
     const source = input || {};
     const state = normaliseState(source);
     const journalBlocked = [];
-    const journalReviewed = [];
     const journalIncluded = [];
     const journalMods = [];
     const journalUnreviewed = new Set();
@@ -200,8 +203,9 @@
       if (key.startsWith(AUTHOR_DECISION_PREFIX) && value && value.author) {
         const author = normaliseAuthor(value.author);
         if (value.status === "blocked") journalBlocked.push(author);
-        else if (value.status === "reviewed") journalReviewed.push(author);
-        else if (value.status === "included") journalIncluded.push(author);
+        // A legacy Hide superseded Exclude. With Hide retired, treat that
+        // latest action as Include without creating another author filter.
+        else if (value.status === "included" || value.status === "reviewed") journalIncluded.push(author);
       } else if (key.startsWith(MOD_DECISION_PREFIX) && value && value.mod) {
         if (value.status === "unreviewed") {
           const cleared = normaliseDecision({ ...value.mod, status: "skip" });
@@ -212,27 +216,20 @@
         }
       }
     }
-    const blockedJournalIndex = createAuthorIndex(journalBlocked);
-    const reviewedJournalIndex = createAuthorIndex(journalReviewed);
     const includedJournalIndex = createAuthorIndex(journalIncluded);
     state.blockedAuthors = dedupeBy([
       ...state.blockedAuthors.filter(author =>
-        !authorIndexHas(reviewedJournalIndex, author) && !authorIndexHas(includedJournalIndex, author)
+        !authorIndexHas(includedJournalIndex, author)
       ),
       ...journalBlocked
     ].filter(author => !authorIndexHas(includedJournalIndex, author)), authorKey);
-    const finalBlockedIndex = createAuthorIndex(state.blockedAuthors);
-    state.reviewedAuthors = dedupeBy([
-      ...state.reviewedAuthors.filter(author =>
-        !authorIndexHas(blockedJournalIndex, author) && !authorIndexHas(includedJournalIndex, author)
-      ),
-      ...journalReviewed
-    ].filter(author => !authorIndexHas(includedJournalIndex, author)), authorKey)
-      .filter(author => !authorIndexHas(finalBlockedIndex, author));
+    state.reviewedAuthors = [];
     state.modDecisions = dedupeBy([
       ...state.modDecisions.filter(decision => !journalUnreviewed.has(decision.key)),
       ...journalMods
     ], decision => decision.key);
+    const keptAuthors = createKeptAuthorIndex(state);
+    state.blockedAuthors = state.blockedAuthors.filter(author => !authorIndexHas(keptAuthors, author));
     return state;
   }
 
@@ -249,8 +246,23 @@
     return state.blockedAuthors.some(blocked => authorsMatch(blocked, author));
   }
 
-  function isAuthorReviewed(state, author) {
-    return state.reviewedAuthors.some(reviewed => authorsMatch(reviewed, author));
+  function decisionAuthor(decision) {
+    return {
+      username: cleanUsername(decision && decision.author),
+      userId: String(decision && decision.authorUserId || "").trim(),
+      profileUrl: String(decision && decision.authorProfileUrl || "")
+    };
+  }
+
+  function createKeptAuthorIndex(state) {
+    return createAuthorIndex((Array.isArray(state && state.modDecisions) ? state.modDecisions : [])
+      .filter(decision => decision && decision.status === "keep")
+      .map(decisionAuthor)
+      .filter(author => author.username || author.userId));
+  }
+
+  function authorHasKeptMod(state, author) {
+    return authorIndexHas(createKeptAuthorIndex(state), author);
   }
 
   function decisionFor(state, mod) {
@@ -265,7 +277,7 @@
       ...source,
       schemaVersion: SCHEMA_VERSION,
       blockedAuthors: [...source.blockedAuthors],
-      reviewedAuthors: [...source.reviewedAuthors],
+      reviewedAuthors: [],
       modDecisions: [...source.modDecisions],
       settings: { ...source.settings }
     };
@@ -274,6 +286,7 @@
   function blockAuthor(state, author, sourceUrl) {
     const next = stateForUpdate(state);
     const item = normaliseAuthor({ ...author, sourceUrl: sourceUrl || author.profileUrl || "" });
+    if (authorHasKeptMod(next, item)) return next;
     const existing = next.blockedAuthors.findIndex(value => {
       if (item.userId && value.userId === item.userId) return true;
       const itemName = normaliseUsername(item.username);
@@ -281,17 +294,6 @@
     });
     if (existing >= 0) next.blockedAuthors[existing] = { ...next.blockedAuthors[existing], ...item };
     else next.blockedAuthors.push(item);
-    next.reviewedAuthors = next.reviewedAuthors.filter(value => !authorsMatch(value, item));
-    return next;
-  }
-
-  function reviewAuthor(state, author, sourceUrl) {
-    const next = stateForUpdate(state);
-    const item = normaliseAuthor({ ...author, sourceUrl: sourceUrl || author.profileUrl || "" });
-    const existing = next.reviewedAuthors.findIndex(value => authorsMatch(value, item));
-    if (existing >= 0) next.reviewedAuthors[existing] = { ...next.reviewedAuthors[existing], ...item };
-    else next.reviewedAuthors.push(item);
-    next.blockedAuthors = next.blockedAuthors.filter(value => !authorsMatch(value, item));
     return next;
   }
 
@@ -301,11 +303,17 @@
     const item = normaliseDecision({
       ...mod,
       author: mod.author && mod.author.username ? mod.author.username : mod.author,
+      authorUserId: mod.author && mod.author.userId ? mod.author.userId : mod.authorUserId,
+      authorProfileUrl: mod.author && mod.author.profileUrl ? mod.author.profileUrl : mod.authorProfileUrl,
       status
     });
     const index = next.modDecisions.findIndex(value => value.key === item.key);
     if (index >= 0) next.modDecisions[index] = item;
     else next.modDecisions.push(item);
+    if (status === "keep") {
+      const keptAuthor = decisionAuthor(item);
+      next.blockedAuthors = next.blockedAuthors.filter(author => !authorsMatch(author, keptAuthor));
+    }
     return next;
   }
 
@@ -326,16 +334,13 @@
 
   function stateToCsv(input) {
     const state = normaliseState(input);
-    const header = ["record_type", "username", "user_id", "game", "mod_id", "status", "title", "author", "added_at", "source_url"];
+    const header = ["record_type", "username", "user_id", "game", "mod_id", "status", "title", "author", "author_user_id", "added_at", "source_url"];
     const rows = [header];
     for (const author of state.blockedAuthors) {
-      rows.push(["blocked_author", author.username, author.userId, "", "", "", "", "", author.addedAt, author.sourceUrl]);
-    }
-    for (const author of state.reviewedAuthors) {
-      rows.push(["reviewed_author", author.username, author.userId, "", "", "", "", "", author.addedAt, author.sourceUrl]);
+      rows.push(["blocked_author", author.username, author.userId, "", "", "", "", "", "", author.addedAt, author.sourceUrl]);
     }
     for (const mod of state.modDecisions) {
-      rows.push(["mod_decision", "", "", mod.game, mod.modId, mod.status, mod.title, mod.author, mod.addedAt, mod.sourceUrl]);
+      rows.push(["mod_decision", "", "", mod.game, mod.modId, mod.status, mod.title, mod.author, mod.authorUserId, mod.addedAt, mod.sourceUrl]);
     }
     return rows.map(row => row.map(csvEscape).join(",")).join("\r\n") + "\r\n";
   }
@@ -393,22 +398,16 @@
           addedAt: record.added_at,
           profileUrl: record.source_url
         });
-      } else if (record.record_type === "reviewed_author" && (record.username || record.user_id)) {
-        state = reviewAuthor(state, {
-          username: record.username,
-          userId: record.user_id,
-          addedAt: record.added_at,
-          profileUrl: record.source_url
-        });
-      } else if (record.record_type === "mod_decision" && record.mod_id && VALID_STATUSES.has(record.status)) {
+      } else if (record.record_type === "mod_decision" && record.mod_id && ["keep", "trim", "maybe", "skip"].includes(record.status)) {
         state = setDecision(state, {
           game: record.game,
           modId: record.mod_id,
           title: record.title,
           author: record.author,
+          authorUserId: record.author_user_id,
           sourceUrl: record.source_url,
           addedAt: record.added_at
-        }, record.status);
+        }, record.status === "skip" ? "skip" : "keep");
       }
     }
     return state;
@@ -424,13 +423,15 @@
     authorKey,
     authorsMatch,
     blockAuthor,
+    authorHasKeptMod,
     clearDecision,
     createAuthorIndex,
+    createKeptAuthorIndex,
     csvToState,
     decisionFor,
+    decisionAuthor,
     defaultState,
     isAuthorBlocked,
-    isAuthorReviewed,
     modKey,
     modDecisionStorageKey,
     normaliseState,
@@ -439,7 +440,6 @@
     parseModUrl,
     publicBlocklistCsv,
     readModTile,
-    reviewAuthor,
     setDecision,
     stateFromStorage,
     stateToCsv,

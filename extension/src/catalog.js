@@ -10,6 +10,8 @@
   let sourcePage = 1;
   let nextSourceCursor = null;
   let scanPaused = false;
+  let showKept = false;
+  let showSkipped = false;
 
   function runtimeDisconnected(error) {
     return /Could not establish connection|Receiving end does not exist|Extension context invalidated/i
@@ -40,6 +42,8 @@
     game: document.getElementById("game-domain"),
     sort: document.getElementById("catalog-sort"),
     load: document.getElementById("load-catalog"),
+    toggleKept: document.getElementById("toggle-kept"),
+    toggleSkipped: document.getElementById("toggle-skipped"),
     manager: document.getElementById("open-manager"),
     summary: document.getElementById("catalog-summary"),
     status: document.getElementById("catalog-status"),
@@ -125,12 +129,16 @@
     );
     const actions = document.createElement("div");
     actions.className = "card-actions";
+    const exclude = actionButton("Exclude", "exclude", mod.key);
+    if (Core.authorHasKeptMod(state, mod.author)) {
+      exclude.textContent = "Kept author";
+      exclude.disabled = true;
+      exclude.title = `Exclude is unavailable because you kept a mod by ${mod.author.username || "this author"}`;
+    }
     actions.append(
       actionButton("Keep", "keep", mod.key),
-      actionButton("Trim", "trim", mod.key),
       actionButton("Skip", "skip", mod.key),
-      actionButton("Hide", "hide", mod.key),
-      actionButton("Exclude", "exclude", mod.key)
+      exclude
     );
     body.append(heading, byline, summary, metadata, actions);
     article.appendChild(body);
@@ -138,16 +146,16 @@
   }
 
   function isVisible(mod) {
-    return !Core.isAuthorBlocked(state, mod.author) &&
-      !Core.isAuthorReviewed(state, mod.author) &&
-      !Core.decisionFor(state, mod);
+    if (Core.isAuthorBlocked(state, mod.author)) return false;
+    const decision = Core.decisionFor(state, mod);
+    return !decision || (showKept && decision.status === "keep") || (showSkipped && decision.status === "skip");
   }
 
   function render() {
     mods = mods.filter(isVisible);
     elements.grid.replaceChildren();
     if (!mods.length) {
-      elements.grid.appendChild(textElement("div", "empty", loading ? "Loading the curated catalogue…" : "No unreviewed mods are loaded. Load the next batch."));
+      elements.grid.appendChild(textElement("div", "empty", loading ? "Loading the curated catalogue…" : "No undecided mods are loaded. Load the next batch."));
     } else {
       for (const mod of mods) elements.grid.appendChild(card(mod));
     }
@@ -160,6 +168,10 @@
       : scanPaused
         ? "Continue scan"
         : "Continue to next source page";
+    elements.toggleKept.textContent = showKept ? "Hide Kept" : "Show Kept";
+    elements.toggleKept.setAttribute("aria-pressed", showKept ? "true" : "false");
+    elements.toggleSkipped.textContent = showSkipped ? "Hide Skipped" : "Show Skipped";
+    elements.toggleSkipped.setAttribute("aria-pressed", showSkipped ? "true" : "false");
   }
 
   async function saveRecoverySnapshot(previous) {
@@ -196,6 +208,8 @@
           mode: "stream",
           gameDomainName: elements.game.value,
           sort: elements.sort.value,
+          showKept,
+          showSkipped,
           page: sourcePage,
           cursor: { page: sourcePage, index: 0, batch: sourcePage }
         }
@@ -208,7 +222,7 @@
       scanPaused = Boolean(response.scanPaused);
       setStatus(scanPaused
         ? `Checked Nexus source pages ${Number(response.streamStartPage || sourcePage).toLocaleString()}–${sourcePage.toLocaleString()}; none were visible after your local lists. Continue when ready.`
-        : `Loaded ${mods.length} unreviewed mods from Nexus source page ${sourcePage}. Decisions remain in Manage and your backups.`);
+        : `Loaded ${mods.length} undecided mods from Nexus source page ${sourcePage}. Decisions remain in Manage and your backups.`);
     } catch (error) {
       setStatus(error.message, true);
     } finally {
@@ -224,11 +238,12 @@
     if (!mod) return;
     button.disabled = true;
     const action = button.dataset.action;
-    if (action === "hide") {
-      await persist(Core.reviewAuthor(state, mod.author, mod.author.profileUrl || mod.sourceUrl));
-      mods = mods.filter(item => !Core.authorsMatch(item.author, mod.author));
-      setStatus(`${mod.author.username} hidden as an author whose catalogue you have reviewed.`);
-    } else if (action === "exclude") {
+    if (action === "exclude") {
+      if (Core.authorHasKeptMod(state, mod.author)) {
+        setStatus(`${mod.author.username || "This author"} cannot be excluded because one of their mods is kept.`, true);
+        render();
+        return;
+      }
       await persist(Core.blockAuthor(state, mod.author, mod.author.profileUrl || mod.sourceUrl));
       mods = mods.filter(item => !Core.authorsMatch(item.author, mod.author));
       setStatus(`${mod.author.username} excluded.`);
@@ -242,6 +257,18 @@
   });
 
   elements.load.addEventListener("click", () => loadBatch(true));
+  elements.toggleKept.addEventListener("click", () => {
+    showKept = !showKept;
+    mods = [];
+    render();
+    loadBatch();
+  });
+  elements.toggleSkipped.addEventListener("click", () => {
+    showSkipped = !showSkipped;
+    mods = [];
+    render();
+    loadBatch();
+  });
   elements.game.addEventListener("change", () => {
     mods = [];
     totalCount = 0;

@@ -252,7 +252,7 @@ test("the review stream never excludes an author who has a kept mod", async () =
   assert.deepEqual(Array.from(result.nodes, node => node.modId), [2]);
 });
 
-test("Keep-protection repair backfills missing authors in batches and removes conflicts", async () => {
+test("Keep-protection repair backfills missing authors but leaves a still-blocked author blocked", async () => {
   let messageListener = null;
   const stored = {
     nexusApiKey: "configured",
@@ -314,11 +314,15 @@ test("Keep-protection repair backfills missing authors in batches and removes co
 
   const result = await messageListener({ type: "reconcile-keep-protection" }, {});
   assert.equal(result.ok, true);
-  assert.equal(result.removedExcludedAuthors, 2);
-  assert.equal(result.enrichedKeepDecisions, 1);
-  assert.equal(result.unresolvedKeepDecisions, 0);
-  assert.equal(stored.blockedAuthors.length, 0);
-  assert.equal(stored.modDecisions.find(mod => mod.modId === "2").authorUserId, "20");
+  // KnownAuthor's Keep already named him, so Keep protection masks that block
+  // as before. ResolvedAuthor is only discovered by the repair; surfacing his
+  // whole catalogue from an old Keep is not the owner's rule (2026-11-30).
+  assert.equal(result.removedExcludedAuthors, 1);
+  assert.equal(result.enrichedKeepDecisions, 0);
+  assert.equal(result.heldForBlockedAuthors, 1);
+  assert.equal(result.unresolvedKeepDecisions, 1);
+  assert.deepEqual(stored.blockedAuthors.map(author => author.userId), ["20"]);
+  assert.equal(stored.modDecisions.find(mod => mod.modId === "2").authorUserId, "");
   assert.equal(queries.length, 2);
 });
 

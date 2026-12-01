@@ -253,20 +253,46 @@ test("a queued unreviewed clears a live Skip from both the journal and the legac
   assert.equal(h.decision({ game: "skyrimspecialedition", modId: "43" }), undefined, "legacy unknown-game Skip");
 });
 
-test("the install-time pass enriches a journal Keep from its legacy copy and never mass-unexcludes", async () => {
-  const listed = { game: "skyrimspecialedition", modId: "42", status: "keep", author: "ExampleAuthor", authorUserId: "1001" };
+const journalKeep = modId => ({ kind: "mod", status: "reviewed", mod: { game: "skyrimspecialedition", modId: String(modId), status: "keep" }, sourceId: "curation-relay" });
+
+test("the install-time pass enriches a journal Keep from its legacy copy when its author is not blocked", async () => {
   const stored = {
-    modDecisions: [listed],
-    "nlcModDecision:skyrimspecialedition%3A42": { kind: "mod", status: "reviewed", mod: { game: "skyrimspecialedition", modId: "42", status: "keep" }, sourceId: "curation-relay" },
-    "nlcAuthorDecision:id%3A1001": blockedJournal(exampleAuthor)
+    modDecisions: [{ game: "skyrimspecialedition", modId: "42", status: "keep", author: "ExampleAuthor", authorUserId: "1001" }],
+    "nlcModDecision:skyrimspecialedition%3A42": journalKeep(42),
+    blockedAuthors: [otherAuthor]
   };
   const h = harness(stored);
   await h.reconcile();
   await flushAll();
   assert.equal(stored["nlcModDecision:skyrimspecialedition%3A42"].mod.authorUserId, "1001");
   assert.equal(stored["nlcModDecision:skyrimspecialedition%3A42"].sourceId, "curation-relay");
-  assert.equal(stored["nlcAuthorDecision:id%3A1001"].status, "blocked", "the full pass masks; it does not unexclude");
-  assert.equal(h.blocked(exampleAuthor), false);
+  assert.equal(h.blocked(otherAuthor), true);
   assert.equal(h.graphQl.length, 0);
   assert.equal(stored.keepProtectionReconciliation.enrichedKeepDecisions, 1);
+  assert.equal(stored.keepProtectionReconciliation.heldForBlockedAuthors, 0);
+});
+
+test("the install-time pass leaves a deliberately excluded author blocked despite an old Keep", async () => {
+  const stored = {
+    nexusApiKey: "test-key",
+    modDecisions: [{ game: "skyrimspecialedition", modId: "42", status: "keep", author: "ExampleAuthor", authorUserId: "1001" }],
+    "nlcModDecision:skyrimspecialedition%3A42": journalKeep(42),
+    "nlcModDecision:skyrimspecialedition%3A43": journalKeep(43),
+    "nlcAuthorDecision:id%3A1001": blockedJournal(exampleAuthor),
+    "nlcAuthorDecision:id%3A2002": blockedJournal(otherAuthor)
+  };
+  const h = harness(stored, { legacyNodes: [{ modId: 43, author: "OtherAuthor", uploader: { memberId: 3003, name: "ThirdAuthor" } }] });
+  await h.installed();
+  await flushAll(); await flushAll();
+  for (const modId of ["42", "43"]) {
+    const mod = stored[`nlcModDecision:skyrimspecialedition%3A${modId}`].mod;
+    assert.equal(mod.author, undefined, `Keep ${modId} keeps no author`);
+    assert.equal(mod.status, "keep");
+  }
+  assert.equal(h.blocked(exampleAuthor), true, "blocked uploader, from the legacy copy");
+  assert.equal(h.blocked(otherAuthor), true, "blocked author credit, from the API");
+  assert.equal(stored["nlcAuthorDecision:id%3A1001"].status, "blocked");
+  assert.equal(stored.keepProtectionReconciliation.heldForBlockedAuthors, 2);
+  assert.equal(stored.keepProtectionReconciliation.enrichedKeepDecisions, 0);
+  assert.equal(h.graphQl.filter(query => query.includes("legacyMods")).length, 1, "the held legacy-copy Keep is not looked up again");
 });

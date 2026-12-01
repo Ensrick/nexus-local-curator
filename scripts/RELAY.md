@@ -82,7 +82,11 @@ uploader with every Keep (today's pages, else the Nexus API). Why it failed
 before: relay Keeps carried no author, the Keep-protection pass ran only at
 install, and its enrichment went to the legacy list while the per-mod journal
 copy without an author won on read. The install-time pass now also enriches
-the journal copy; it masks blocks but does not write Unexcludes en masse.
+the journal copy, but never for an author who still has a block on record
+(0.17.1): Keep protection unblocks the whole author, so an old Keep must not
+surface a catalogue he excluded on purpose. Those Keeps stay without an author
+(`heldForBlockedAuthors` in `keepProtectionReconciliation`); only a Keep
+applied now, on his words, lifts a block.
 
 **Unskip.** A queued `keep` or `unreviewed` replaces a live Skip, whether it is
 held in the journal or the legacy list (tested; the extension needed no change).

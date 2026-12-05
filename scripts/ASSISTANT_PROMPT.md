@@ -50,7 +50,7 @@ your reply. Nothing else in the reply is machine-read.
    superseded, or one of the standing hard filters (new races, VR-exclusive,
    top/bottom armour separation, MCO / BFCO / SkySA / SCAR dependency, Valhalla
    Combat dependency, Animated Armoury dependency, OStim dependency,
-   LotD-only purpose, 3BA / BHUNP / UNP-only bodies, body-jiggle physics,
+   LotD-only purpose, outfits that don't fit the current body stack (owner 2026-12-05: realistic body physics are fine, female-only is no reason by itself, eye candy is the line), 
    glossy or flawless skin art direction). Parody and meme mods fail the
    earnestness bar and may be skipped. Everything else is the user's call.
 7. **Sexual or skimpy content is never a skip reason.** Flag it, leave it

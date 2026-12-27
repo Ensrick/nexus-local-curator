@@ -2,6 +2,7 @@
   "use strict";
 
   const API_BATCH_SIZE = 80;
+  const DEFAULT_GAME = "skyrimspecialedition";
   const SORTS = Object.freeze({
     newest: { createdAt: { direction: "DESC" } },
     oldest: { createdAt: { direction: "ASC" } },
@@ -23,8 +24,13 @@
     return { userIds, usernames };
   }
 
-  function authorExclusions(state) {
-    return authorExclusionsFor(Array.isArray(state && state.blockedAuthors) ? state.blockedAuthors : []);
+  // `blockedAuthors` holds the Skyrim SE exclusions; other games name
+  // themselves on each `gameBlockedAuthors` row.
+  function authorExclusions(state, gameDomainName) {
+    const game = String(gameDomainName || DEFAULT_GAME).trim().toLocaleLowerCase();
+    const list = game === DEFAULT_GAME ? state && state.blockedAuthors : state && state.gameBlockedAuthors;
+    return authorExclusionsFor((Array.isArray(list) ? list : [])
+      .filter(author => game === DEFAULT_GAME || String(author && author.game || "").trim().toLocaleLowerCase() === game));
   }
 
   function addAuthorExclusions(filter, exclusions) {
@@ -37,7 +43,7 @@
   function excludedModIds(state, gameDomainName) {
     const game = String(gameDomainName || "").trim().toLocaleLowerCase();
     return unique((Array.isArray(state && state.modDecisions) ? state.modDecisions : [])
-      .filter(mod => mod && (mod.game === game || mod.game === "unknown"))
+      .filter(mod => mod && (mod.game === game || (mod.game === "unknown" && game === DEFAULT_GAME)))
       .map(mod => String(mod.modId || "").trim()));
   }
 
@@ -52,7 +58,7 @@
 
   function buildModsVariables(request) {
     const input = request || {};
-    const gameDomainName = String(input.gameDomainName || "skyrimspecialedition").trim().toLocaleLowerCase();
+    const gameDomainName = String(input.gameDomainName || DEFAULT_GAME).trim().toLocaleLowerCase();
     const state = input.state || {};
     const baseFilter = {
       op: "AND",
@@ -65,7 +71,7 @@
     };
     const modIds = excludedModIds(state, gameDomainName);
     if (modIds.length) baseFilter.modId = notEquals(modIds);
-    const blocked = authorExclusionsFor(Array.isArray(state.blockedAuthors) ? state.blockedAuthors : []);
+    const blocked = authorExclusions(state, gameDomainName);
     const excludedOnlyFilter = addAuthorExclusions(baseFilter, blocked);
     const filter = excludedOnlyFilter;
 

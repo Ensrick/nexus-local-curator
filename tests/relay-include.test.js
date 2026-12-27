@@ -167,12 +167,12 @@ test("malformed Unexclude rows never write storage", async () => {
   assert.deepEqual(stored, before);
 });
 
-test("the author poll announces protocol 2 and the extension version", async () => {
+test("the author poll announces protocol 3 and the extension version", async () => {
   const h = harness({}, { authors: [], version: "0.17.0" });
   await h.poll();
   const get = h.requests.find(r => r.url.endsWith("/author-decisions"));
   assert.equal(get.request.headers["X-NLC-Author-Relay"], "1");
-  assert.equal(get.request.headers["X-NLC-Author-Protocol"], "2");
+  assert.equal(get.request.headers["X-NLC-Author-Protocol"], "3");
   assert.equal(get.request.headers["X-NLC-Extension-Version"], "0.17.0");
 });
 

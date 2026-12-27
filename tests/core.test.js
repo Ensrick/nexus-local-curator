@@ -33,7 +33,7 @@ test("migrates the prototype string arrays", () => {
     blockedAuthors: ["Alice", "alice", "Bob"],
     blockedMods: ["https://www.nexusmods.com/skyrimspecialedition/mods/12", "34"]
   });
-  assert.equal(state.schemaVersion, 6);
+  assert.equal(state.schemaVersion, 7);
   assert.equal(state.blockedAuthors.length, 2);
   assert.equal(state.modDecisions.length, 2);
   assert.equal(state.modDecisions.find(item => item.modId === "12").status, "skip");

@@ -41,6 +41,26 @@ that reloads the helper, **not Firefox**, without disabling its watchdog.
 Routine curation only writes the queue. Verify live blocked-author readback
 after acknowledgement, not merely file creation or a simulated test.
 
+## One list per game (0.18.0+, 2026-12-27)
+
+Owner rule, 2026-12-27: excluded authors apply only when browsing Skyrim
+Special Edition, not any other game, and the lists are separate by game.
+
+- An author row without a game means Skyrim SE, so existing plans and queue
+  files keep working. Another game is named by its Nexus address, in the entry
+  (`"game": "7daystodie"`) or for a whole file with `--game 7daystodie`;
+  `include-author` takes the same option. When you review a page of another
+  game, always pass its game, or the exclusion lands in the Skyrim SE list.
+- Author relay protocol 3 announces that support. The queue scripts refuse
+  another game while an older extension is polling: it would ignore the game
+  and exclude the author everywhere.
+- A Keep protects its author, and lifts an exclusion, only in its own game.
+- Storage: Skyrim SE stays in `blockedAuthors` and `nlcAuthorDecision:<author>`,
+  unchanged, because the Skyrim tools read those keys. Other games use
+  `gameBlockedAuthors` (each row has `game`) and
+  `nlcGameAuthorDecision:<game>|<author>`. A tool that wants another game's
+  exclusions must read those; `frontier.cb.is_blocked` answers for Skyrim SE.
+
 ## Owner Unexclude, unskip and Keep (0.17.0+, 2026-11-30)
 
 Owner rule, 2026-11-30: "Allow the curator to unskip and to unexclude

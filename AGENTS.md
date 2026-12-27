@@ -54,3 +54,6 @@ Never describe a private file edit as a live browser block.
 Extension0.17.0 (author relay protocol 2) adds owner Unexcludes
 (`queue-decisions.py include-author`) and lifts a relay Keep's author block;
 older extensions are shown only block rows. See `scripts/RELAY.md`.
+Extension0.18.0 (author relay protocol 3) keeps every list separate by game.
+An author row without a game is Skyrim Special Edition; pass `--game <slug>`
+when reviewing any other game. `blockedAuthors` holds Skyrim SE only.

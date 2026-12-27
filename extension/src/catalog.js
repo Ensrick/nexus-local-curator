@@ -13,6 +13,21 @@
   let showKept = false;
   let showSkipped = false;
 
+  // `state` is replaced, never edited, so its author indexes are built once
+  // per change instead of scanning the whole list for every card.
+  let indexedState = null;
+  let authorIndexes = null;
+  function indexes() {
+    if (indexedState !== state) {
+      indexedState = state;
+      authorIndexes = {
+        blocked: Core.createGameAuthorIndexes(Core.allBlockedAuthors(state)),
+        kept: Core.createKeptAuthorIndexes(state)
+      };
+    }
+    return authorIndexes;
+  }
+
   function runtimeDisconnected(error) {
     return /Could not establish connection|Receiving end does not exist|Extension context invalidated/i
       .test(String(error && error.message || error || ""));
@@ -130,7 +145,7 @@
     const actions = document.createElement("div");
     actions.className = "card-actions";
     const exclude = actionButton("Exclude", "exclude", mod.key);
-    if (Core.authorHasKeptMod(state, mod.author)) {
+    if (Core.gameAuthorIndexHas(indexes().kept, mod.author, mod.game)) {
       exclude.textContent = "Kept author";
       exclude.disabled = true;
       exclude.title = `Exclude is unavailable because you kept a mod by ${mod.author.username || "this author"}`;
@@ -146,12 +161,25 @@
   }
 
   function isVisible(mod) {
-    if (Core.isAuthorBlocked(state, mod.author)) return false;
+    if (Core.gameAuthorIndexHas(indexes().blocked, mod.author, mod.game)) return false;
     const decision = Core.decisionFor(state, mod);
     return !decision || (showKept && decision.status === "keep") || (showSkipped && decision.status === "skip");
   }
 
+  // Offer every game that already has saved lists, besides the built-in ones.
+  function addSavedGames() {
+    const listed = new Set(Array.from(elements.game.options, option => option.value));
+    for (const game of Core.savedGames(state)) {
+      if (listed.has(game)) continue;
+      const option = document.createElement("option");
+      option.value = game;
+      option.textContent = Core.gameName(game);
+      elements.game.appendChild(option);
+    }
+  }
+
   function render() {
+    addSavedGames();
     mods = mods.filter(isVisible);
     elements.grid.replaceChildren();
     if (!mods.length) {
@@ -239,14 +267,14 @@
     button.disabled = true;
     const action = button.dataset.action;
     if (action === "exclude") {
-      if (Core.authorHasKeptMod(state, mod.author)) {
+      if (Core.authorHasKeptMod(state, mod.author, mod.game)) {
         setStatus(`${mod.author.username || "This author"} cannot be excluded because one of their mods is kept.`, true);
         render();
         return;
       }
-      await persist(Core.blockAuthor(state, mod.author, mod.author.profileUrl || mod.sourceUrl));
-      mods = mods.filter(item => !Core.authorsMatch(item.author, mod.author));
-      setStatus(`${mod.author.username} excluded.`);
+      await persist(Core.blockAuthor(state, mod.author, mod.author.profileUrl || mod.sourceUrl, mod.game));
+      mods = mods.filter(item => item.game !== mod.game || !Core.authorsMatch(item.author, mod.author));
+      setStatus(`${mod.author.username} excluded in ${Core.gameName(mod.game)}.`);
     } else if (Core.VALID_STATUSES.has(action)) {
       await persist(Core.setDecision(state, mod, action));
       mods = mods.filter(item => item.key !== mod.key);

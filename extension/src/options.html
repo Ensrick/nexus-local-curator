@@ -24,6 +24,9 @@
         <h2>Manage saved lists</h2>
         <p id="manage-view-help">Skipped mods are shown first so large author lists do not bury them.</p>
       </div>
+      <label class="filter-label">Game
+        <select id="manage-game"></select>
+      </label>
       <label class="filter-label">View
         <select id="manage-view">
           <option value="skip">Skipped mods</option>
@@ -55,7 +58,7 @@
       <div class="section-heading">
         <div>
           <h2>Excluded authors (blocked)</h2>
-          <p>Authors you want nothing to do with. Matching is case-insensitive and also uses the Nexus user ID when available.</p>
+          <p>Authors you want nothing to do with in one game. Each exclusion applies only to the game it was made in. Matching is case-insensitive and also uses the Nexus user ID when available.</p>
         </div>
         <form id="add-author-form" class="inline-form">
           <label class="sr-only" for="author-name">Author username</label>
@@ -65,7 +68,7 @@
       </div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Username</th><th>User ID</th><th>Added</th><th></th></tr></thead>
+          <thead><tr><th>Username</th><th>User ID</th><th>Game</th><th>Added</th><th></th></tr></thead>
           <tbody id="authors-body"></tbody>
         </table>
       </div>

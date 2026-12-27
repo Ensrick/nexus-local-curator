@@ -1,10 +1,48 @@
 (function initialiseNexusCuratorCore(root) {
   "use strict";
 
-  const SCHEMA_VERSION = 6;
+  const SCHEMA_VERSION = 7;
   const VALID_STATUSES = new Set(["keep", "skip"]);
+  // Excluded authors belong to one game. Skyrim Special Edition keeps the
+  // original `blockedAuthors` list and journal prefix, because every exclusion
+  // saved before schema 7 was made for it and outside tools read those keys as
+  // Skyrim SE data. Other games live in `gameBlockedAuthors` (each row names
+  // its game) and under their own journal prefix, so neither can leak.
+  const DEFAULT_GAME = "skyrimspecialedition";
+  const GAME_NAMES = {
+    skyrimspecialedition: "Skyrim Special Edition",
+    skyrim: "Skyrim",
+    "7daystodie": "7 Days to Die",
+    fallout4: "Fallout 4",
+    unknown: "Unknown game"
+  };
   const AUTHOR_DECISION_PREFIX = "nlcAuthorDecision:";
+  const GAME_AUTHOR_DECISION_PREFIX = "nlcGameAuthorDecision:";
   const MOD_DECISION_PREFIX = "nlcModDecision:";
+
+  function normaliseGame(value) {
+    return String(value || "").trim().toLocaleLowerCase();
+  }
+
+  function isGameSlug(value) {
+    return /^[a-z0-9-]+$/.test(String(value || ""));
+  }
+
+  function gameName(value) {
+    const game = normaliseGame(value);
+    return Object.prototype.hasOwnProperty.call(GAME_NAMES, game) ? GAME_NAMES[game] : game;
+  }
+
+  function authorGame(author) {
+    return normaliseGame(author && author.game) || DEFAULT_GAME;
+  }
+
+  // Decisions without a game come from the January 2026 prototype, which was
+  // only ever used on Skyrim SE.
+  function decisionGame(decision) {
+    const game = normaliseGame(decision && decision.game);
+    return !game || game === "unknown" ? DEFAULT_GAME : game;
+  }
 
   function normaliseUsername(value) {
     return String(value || "").trim().toLocaleLowerCase();
@@ -17,6 +55,13 @@
   function authorKey(author) {
     if (author && author.userId) return `id:${String(author.userId).trim()}`;
     return `name:${normaliseUsername(author && author.username)}`;
+  }
+
+  // Identity of one saved exclusion: the same author can be excluded in one
+  // game and wanted in another.
+  function authorEntryKey(author) {
+    const game = authorGame(author);
+    return game === DEFAULT_GAME ? authorKey(author) : `${game}|${authorKey(author)}`;
   }
 
   function createAuthorIndex(authors) {
@@ -37,13 +82,50 @@
     return Boolean((userId && index.userIds.has(userId)) || (username && index.usernames.has(username)));
   }
 
+  // Map of game -> author index, for constant-time checks on a page.
+  function createGameAuthorIndexes(authors) {
+    const byGame = new Map();
+    for (const author of Array.isArray(authors) ? authors : []) {
+      const game = authorGame(author);
+      if (!byGame.has(game)) byGame.set(game, []);
+      byGame.get(game).push(author);
+    }
+    return new Map(Array.from(byGame, ([game, list]) => [game, createAuthorIndex(list)]));
+  }
+
+  function gameAuthorIndexHas(indexes, author, game) {
+    const index = indexes.get(normaliseGame(game) || DEFAULT_GAME);
+    return Boolean(index && authorIndexHas(index, author));
+  }
+
   function modKey(mod) {
     const game = String(mod && mod.game || "unknown").trim().toLocaleLowerCase();
     return `${game}:${String(mod && mod.modId || "").trim()}`;
   }
 
-  function authorDecisionStorageKey(author) {
-    return `${AUTHOR_DECISION_PREFIX}${encodeURIComponent(authorKey(author))}`;
+  function authorDecisionStorageKey(author, game) {
+    const entry = { ...(author || {}), game: normaliseGame(game) || authorGame(author) };
+    const prefix = entry.game === DEFAULT_GAME ? AUTHOR_DECISION_PREFIX : GAME_AUTHOR_DECISION_PREFIX;
+    return `${prefix}${encodeURIComponent(authorEntryKey(entry))}`;
+  }
+
+  function isAuthorDecisionKey(key) {
+    return key.startsWith(AUTHOR_DECISION_PREFIX) || key.startsWith(GAME_AUTHOR_DECISION_PREFIX);
+  }
+
+  function isDecisionKey(key) {
+    return isAuthorDecisionKey(key) || key.startsWith(MOD_DECISION_PREFIX);
+  }
+
+  // The author of one journal entry, with the game its key prefix implies.
+  function journalAuthor(key, value) {
+    if (!value || !value.author || !isAuthorDecisionKey(key)) return null;
+    const author = normaliseAuthor(value.author);
+    if (key.startsWith(AUTHOR_DECISION_PREFIX)) {
+      delete author.game;
+      return author;
+    }
+    return author.game ? author : null;
   }
 
   function modDecisionStorageKey(mod) {
@@ -112,6 +194,7 @@
     return {
       schemaVersion: SCHEMA_VERSION,
       blockedAuthors: [],
+      gameBlockedAuthors: [],
       reviewedAuthors: [],
       modDecisions: [],
       settings: {
@@ -122,12 +205,40 @@
 
   function normaliseAuthor(value) {
     const input = typeof value === "string" ? { username: value } : (value || {});
-    return {
+    const author = {
       username: cleanUsername(input.username),
       userId: String(input.userId || "").trim(),
       addedAt: input.addedAt || new Date().toISOString(),
       sourceUrl: String(input.sourceUrl || "")
     };
+    // Rows without a game are Skyrim SE, so that list stays as it always was.
+    const game = authorGame(input);
+    if (game !== DEFAULT_GAME) author.game = game;
+    return author;
+  }
+
+  function allBlockedAuthors(state) {
+    const source = state || {};
+    return [
+      ...(Array.isArray(source.blockedAuthors) ? source.blockedAuthors : []),
+      ...(Array.isArray(source.gameBlockedAuthors) ? source.gameBlockedAuthors : [])
+        .filter(author => author && normaliseGame(author.game))
+    ];
+  }
+
+  function blockedAuthorsFor(state, game) {
+    const wanted = normaliseGame(game) || DEFAULT_GAME;
+    return allBlockedAuthors(state).filter(author => authorGame(author) === wanted);
+  }
+
+  // Store each exclusion in the list its game belongs to, leaving out authors
+  // protected by a Keep in that same game.
+  function assignBlockedAuthors(state, authors) {
+    const kept = createKeptAuthorIndexes(state);
+    const allowed = authors.filter(author => !gameAuthorIndexHas(kept, author, authorGame(author)));
+    state.blockedAuthors = allowed.filter(author => authorGame(author) === DEFAULT_GAME);
+    state.gameBlockedAuthors = allowed.filter(author => authorGame(author) !== DEFAULT_GAME);
+    return state;
   }
 
   function normaliseDecision(value) {
@@ -163,9 +274,9 @@
   function normaliseState(input) {
     const source = input || {};
     const state = defaultState();
-    state.blockedAuthors = dedupeBy(
-      (Array.isArray(source.blockedAuthors) ? source.blockedAuthors : []).map(normaliseAuthor).filter(a => a.username || a.userId),
-      authorKey
+    const blockedAuthors = dedupeBy(
+      allBlockedAuthors(source).map(normaliseAuthor).filter(a => a.username || a.userId),
+      authorEntryKey
     );
     // reviewedAuthors was the retired author-level Hide list. Keep the empty
     // field for old backups, but never use it to suppress newly uploaded mods.
@@ -180,8 +291,7 @@
       }
     }
     state.modDecisions = dedupeBy(decisions.filter(d => d.modId), d => d.key);
-    const keptAuthors = createKeptAuthorIndex(state);
-    state.blockedAuthors = state.blockedAuthors.filter(author => !authorIndexHas(keptAuthors, author));
+    assignBlockedAuthors(state, blockedAuthors);
     state.settings = {
       ...state.settings,
       ...(source.settings && typeof source.settings === "object" ? source.settings : {})
@@ -200,8 +310,8 @@
     const journalMods = [];
     const journalUnreviewed = new Set();
     for (const [key, value] of Object.entries(source)) {
-      if (key.startsWith(AUTHOR_DECISION_PREFIX) && value && value.author) {
-        const author = normaliseAuthor(value.author);
+      const author = journalAuthor(key, value);
+      if (author) {
         if (value.status === "blocked") journalBlocked.push(author);
         // A legacy Hide superseded Exclude. With Hide retired, treat that
         // latest action as Include without creating another author filter.
@@ -210,41 +320,38 @@
         if (value.status === "unreviewed") {
           const cleared = normaliseDecision({ ...value.mod, status: "skip" });
           journalUnreviewed.add(cleared.key);
-          if (cleared.modId) journalUnreviewed.add(`unknown:${cleared.modId}`);
+          if (cleared.modId && decisionGame(cleared) === DEFAULT_GAME) journalUnreviewed.add(`unknown:${cleared.modId}`);
         } else {
           journalMods.push(normaliseDecision(value.mod));
         }
       }
     }
-    const includedJournalIndex = createAuthorIndex(journalIncluded);
-    state.blockedAuthors = dedupeBy([
-      ...state.blockedAuthors.filter(author =>
-        !authorIndexHas(includedJournalIndex, author)
-      ),
+    const includedJournal = createGameAuthorIndexes(journalIncluded);
+    const blockedAuthors = dedupeBy([
+      ...allBlockedAuthors(state),
       ...journalBlocked
-    ].filter(author => !authorIndexHas(includedJournalIndex, author)), authorKey);
+    ].filter(author => !gameAuthorIndexHas(includedJournal, author, authorGame(author))), authorEntryKey);
     state.reviewedAuthors = [];
     state.modDecisions = dedupeBy([
       ...state.modDecisions.filter(decision => !journalUnreviewed.has(decision.key)),
       ...journalMods
     ], decision => decision.key);
-    const keptAuthors = createKeptAuthorIndex(state);
-    state.blockedAuthors = state.blockedAuthors.filter(author => !authorIndexHas(keptAuthors, author));
-    return state;
+    return assignBlockedAuthors(state, blockedAuthors);
   }
 
-  // Every author block still on record (legacy list or journal), before Keep
-  // protection hides it. An owner Include removes an author from this list;
+  // Every author block still on record in one game (list or journal), before
+  // Keep protection hides it. An owner Include removes an author from this list;
   // a Keep only masks it, so a later Unkeep would bring the block back.
-  function recordedAuthorBlocks(input) {
+  function recordedAuthorBlocks(input, game) {
     const source = input || {};
-    const blocked = (Array.isArray(source.blockedAuthors) ? source.blockedAuthors : [])
+    const wanted = normaliseGame(game) || DEFAULT_GAME;
+    const blocked = blockedAuthorsFor(source, wanted)
       .map(normaliseAuthor)
       .filter(author => author.username || author.userId);
     const included = [];
     for (const [key, value] of Object.entries(source)) {
-      if (!key.startsWith(AUTHOR_DECISION_PREFIX) || !value || !value.author) continue;
-      const author = normaliseAuthor(value.author);
+      const author = journalAuthor(key, value);
+      if (!author || authorGame(author) !== wanted) continue;
       if (value.status === "blocked") blocked.push(author);
       else if (value.status === "included" || value.status === "reviewed") included.push(author);
     }
@@ -261,8 +368,8 @@
     return Boolean(leftName) && leftName === rightName;
   }
 
-  function isAuthorBlocked(state, author) {
-    return state.blockedAuthors.some(blocked => authorsMatch(blocked, author));
+  function isAuthorBlocked(state, author, game) {
+    return blockedAuthorsFor(state, game || authorGame(author)).some(blocked => authorsMatch(blocked, author));
   }
 
   function decisionAuthor(decision) {
@@ -273,21 +380,35 @@
     };
   }
 
-  function createKeptAuthorIndex(state) {
-    return createAuthorIndex((Array.isArray(state && state.modDecisions) ? state.modDecisions : [])
+  function keptDecisions(state) {
+    return (Array.isArray(state && state.modDecisions) ? state.modDecisions : [])
       .filter(decision => decision && decision.status === "keep")
-      .map(decisionAuthor)
-      .filter(author => author.username || author.userId));
+      .map(decision => ({ ...decisionAuthor(decision), game: decisionGame(decision) }))
+      .filter(author => author.username || author.userId);
   }
 
-  function authorHasKeptMod(state, author) {
-    return authorIndexHas(createKeptAuthorIndex(state), author);
+  // A Keep protects its author from Exclude only in the game it was made in.
+  function createKeptAuthorIndexes(state) {
+    return createGameAuthorIndexes(keptDecisions(state));
+  }
+
+  function authorHasKeptMod(state, author, game) {
+    return gameAuthorIndexHas(createKeptAuthorIndexes(state), author, game || authorGame(author));
   }
 
   function decisionFor(state, mod) {
     const exactKey = modKey(mod);
-    return state.modDecisions.find(item => item.key === exactKey) ||
-      state.modDecisions.find(item => item.game === "unknown" && item.modId === String(mod.modId));
+    const exact = state.modDecisions.find(item => item.key === exactKey);
+    if (exact || decisionGame(mod) !== DEFAULT_GAME) return exact;
+    return state.modDecisions.find(item => item.game === "unknown" && item.modId === String(mod.modId));
+  }
+
+  // Every game with saved exclusions or decisions, Skyrim SE first.
+  function savedGames(state) {
+    const games = new Set([DEFAULT_GAME]);
+    for (const author of allBlockedAuthors(state)) games.add(authorGame(author));
+    for (const decision of Array.isArray(state && state.modDecisions) ? state.modDecisions : []) games.add(decisionGame(decision));
+    return Array.from(games);
   }
 
   function stateForUpdate(state) {
@@ -296,23 +417,26 @@
       ...source,
       schemaVersion: SCHEMA_VERSION,
       blockedAuthors: [...source.blockedAuthors],
+      gameBlockedAuthors: [...source.gameBlockedAuthors],
       reviewedAuthors: [],
       modDecisions: [...source.modDecisions],
       settings: { ...source.settings }
     };
   }
 
-  function blockAuthor(state, author, sourceUrl) {
+  function blockAuthor(state, author, sourceUrl, game) {
     const next = stateForUpdate(state);
-    const item = normaliseAuthor({ ...author, sourceUrl: sourceUrl || author.profileUrl || "" });
-    if (authorHasKeptMod(next, item)) return next;
-    const existing = next.blockedAuthors.findIndex(value => {
-      if (item.userId && value.userId === item.userId) return true;
-      const itemName = normaliseUsername(item.username);
-      return itemName && normaliseUsername(value.username) === itemName;
+    const item = normaliseAuthor({
+      ...author,
+      game: normaliseGame(game) || authorGame(author),
+      sourceUrl: sourceUrl || author.profileUrl || ""
     });
-    if (existing >= 0) next.blockedAuthors[existing] = { ...next.blockedAuthors[existing], ...item };
-    else next.blockedAuthors.push(item);
+    const itemGame = authorGame(item);
+    if (authorHasKeptMod(next, item, itemGame)) return next;
+    const list = itemGame === DEFAULT_GAME ? next.blockedAuthors : next.gameBlockedAuthors;
+    const existing = list.findIndex(value => authorGame(value) === itemGame && authorsMatch(value, item));
+    if (existing >= 0) list[existing] = { ...list[existing], ...item };
+    else list.push(item);
     return next;
   }
 
@@ -331,7 +455,10 @@
     else next.modDecisions.push(item);
     if (status === "keep") {
       const keptAuthor = decisionAuthor(item);
-      next.blockedAuthors = next.blockedAuthors.filter(author => !authorsMatch(author, keptAuthor));
+      const game = decisionGame(item);
+      const stays = author => authorGame(author) !== game || !authorsMatch(author, keptAuthor);
+      next.blockedAuthors = next.blockedAuthors.filter(stays);
+      next.gameBlockedAuthors = next.gameBlockedAuthors.filter(stays);
     }
     return next;
   }
@@ -339,7 +466,7 @@
   function clearDecision(state, mod) {
     const next = stateForUpdate(state);
     const exactKey = modKey(mod);
-    const modId = String(mod && mod.modId || "").trim();
+    const modId = decisionGame(mod) === DEFAULT_GAME ? String(mod && mod.modId || "").trim() : "";
     next.modDecisions = next.modDecisions.filter(item =>
       item.key !== exactKey && !(modId && item.game === "unknown" && item.modId === modId)
     );
@@ -355,8 +482,8 @@
     const state = normaliseState(input);
     const header = ["record_type", "username", "user_id", "game", "mod_id", "status", "title", "author", "author_user_id", "added_at", "source_url"];
     const rows = [header];
-    for (const author of state.blockedAuthors) {
-      rows.push(["blocked_author", author.username, author.userId, "", "", "", "", "", "", author.addedAt, author.sourceUrl]);
+    for (const author of allBlockedAuthors(state)) {
+      rows.push(["blocked_author", author.username, author.userId, authorGame(author), "", "", "", "", "", author.addedAt, author.sourceUrl]);
     }
     for (const mod of state.modDecisions) {
       rows.push(["mod_decision", "", "", mod.game, mod.modId, mod.status, mod.title, mod.author, mod.authorUserId, mod.addedAt, mod.sourceUrl]);
@@ -368,7 +495,8 @@
     const source = normaliseState(input);
     return stateToCsv({
       ...defaultState(),
-      blockedAuthors: source.blockedAuthors
+      blockedAuthors: source.blockedAuthors,
+      gameBlockedAuthors: source.gameBlockedAuthors
     });
   }
 
@@ -416,7 +544,7 @@
           userId: record.user_id,
           addedAt: record.added_at,
           profileUrl: record.source_url
-        });
+        }, "", record.game);
       } else if (record.record_type === "mod_decision" && record.mod_id && ["keep", "trim", "maybe", "skip"].includes(record.status)) {
         state = setDecision(state, {
           game: record.game,
@@ -435,24 +563,39 @@
   const api = {
     SCHEMA_VERSION,
     VALID_STATUSES,
+    DEFAULT_GAME,
     AUTHOR_DECISION_PREFIX,
+    GAME_AUTHOR_DECISION_PREFIX,
     MOD_DECISION_PREFIX,
+    allBlockedAuthors,
+    authorEntryKey,
+    authorGame,
     authorIndexHas,
     authorDecisionStorageKey,
     authorKey,
     authorsMatch,
     blockAuthor,
+    blockedAuthorsFor,
     authorHasKeptMod,
     clearDecision,
     createAuthorIndex,
-    createKeptAuthorIndex,
+    createGameAuthorIndexes,
+    createKeptAuthorIndexes,
     csvToState,
     decisionFor,
     decisionAuthor,
+    decisionGame,
     defaultState,
+    gameAuthorIndexHas,
+    gameName,
     isAuthorBlocked,
+    isAuthorDecisionKey,
+    isDecisionKey,
+    isGameSlug,
+    journalAuthor,
     modKey,
     modDecisionStorageKey,
+    normaliseGame,
     normaliseState,
     normaliseUsername,
     parseCsv,
@@ -460,6 +603,7 @@
     publicBlocklistCsv,
     readModTile,
     recordedAuthorBlocks,
+    savedGames,
     setDecision,
     stateFromStorage,
     stateToCsv,

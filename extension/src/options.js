@@ -7,6 +7,9 @@
   let recoveryEntry = null;
   let apiKeyConfigured = false;
   const MANAGE_VIEWS = new Set(["skip", "excluded", "keep", "decisions", "all"]);
+  const ALL_GAMES = "all";
+  // Which game's lists are shown. Exclusions, Keeps and Skips never cross games.
+  let selectedGame = Core.DEFAULT_GAME;
   const STATUS_LABELS = { keep: "Keep", skip: "Skip" };
   const STATUS_NOUNS = { keep: "kept", skip: "skipped" };
 
@@ -14,6 +17,7 @@
     summary: document.getElementById("summary"),
     authors: document.getElementById("authors-body"),
     mods: document.getElementById("mods-body"),
+    manageGame: document.getElementById("manage-game"),
     manageView: document.getElementById("manage-view"),
     manageViewHelp: document.getElementById("manage-view-help"),
     excludedAuthorsSection: document.getElementById("excluded-authors-section"),
@@ -54,6 +58,15 @@
     return td;
   }
 
+  function withAuthors(authors) {
+    const isDefault = author => Core.authorGame(author) === Core.DEFAULT_GAME;
+    return {
+      ...state,
+      blockedAuthors: authors.filter(isDefault),
+      gameBlockedAuthors: authors.filter(author => !isDefault(author))
+    };
+  }
+
   function removeButton(type, key) {
     const button = document.createElement("button");
     button.type = "button";
@@ -63,13 +76,39 @@
     return button;
   }
 
+  function shownAuthors() {
+    return selectedGame === ALL_GAMES ? Core.allBlockedAuthors(state) : Core.blockedAuthorsFor(state, selectedGame);
+  }
+
+  function shownDecisions() {
+    return selectedGame === ALL_GAMES
+      ? state.modDecisions
+      : state.modDecisions.filter(item => Core.decisionGame(item) === selectedGame);
+  }
+
+  function renderGameChoices() {
+    const games = Core.savedGames(state);
+    if (selectedGame !== ALL_GAMES && !games.includes(selectedGame)) games.push(selectedGame);
+    const choices = [...games.map(game => [game, Core.gameName(game)]), [ALL_GAMES, "All games"]];
+    const current = Array.from(elements.manageGame.options, option => option.value).join("|");
+    if (current !== choices.map(([value]) => value).join("|")) {
+      elements.manageGame.replaceChildren(...choices.map(([value, label]) => {
+        const option = document.createElement("option");
+        option.value = value;
+        option.textContent = label;
+        return option;
+      }));
+    }
+    elements.manageGame.value = selectedGame;
+  }
+
   function renderAuthors() {
     elements.authors.replaceChildren();
-    const authors = [...state.blockedAuthors].sort((a, b) => a.username.localeCompare(b.username));
+    const authors = [...shownAuthors()].sort((a, b) => a.username.localeCompare(b.username));
     if (!authors.length) {
       const row = document.createElement("tr");
       const td = cell("No authors excluded yet. Use Exclude author on a Nexus mod card.");
-      td.colSpan = 4;
+      td.colSpan = 5;
       td.className = "empty";
       row.appendChild(td);
       elements.authors.appendChild(row);
@@ -77,9 +116,14 @@
     }
     for (const author of authors) {
       const row = document.createElement("tr");
-      row.append(cell(author.username), cell(author.userId), cell(new Date(author.addedAt).toLocaleString()));
+      row.append(
+        cell(author.username),
+        cell(author.userId),
+        cell(Core.gameName(Core.authorGame(author))),
+        cell(new Date(author.addedAt).toLocaleString())
+      );
       const actions = document.createElement("td");
-      actions.appendChild(removeButton("author", Core.authorKey(author)));
+      actions.appendChild(removeButton("author", Core.authorEntryKey(author)));
       row.appendChild(actions);
       elements.authors.appendChild(row);
     }
@@ -87,7 +131,7 @@
 
   function renderMods(selected) {
     elements.mods.replaceChildren();
-    const decisions = [...state.modDecisions]
+    const decisions = [...shownDecisions()]
       .filter(item => selected === "decisions" || item.status === selected)
       .sort((a, b) => a.status.localeCompare(b.status) || a.title.localeCompare(b.title));
     if (!decisions.length) {
@@ -115,7 +159,7 @@
         link.rel = "noreferrer";
         modCell.appendChild(link);
       } else modCell.textContent = mod.title || `Mod ${mod.modId}`;
-      row.append(statusCell, modCell, cell(mod.author), cell(mod.game));
+      row.append(statusCell, modCell, cell(mod.author), cell(Core.gameName(mod.game)));
       const actions = document.createElement("td");
       actions.appendChild(removeButton("mod", mod.key));
       row.appendChild(actions);
@@ -124,8 +168,11 @@
   }
 
   function renderMetadata() {
+    renderGameChoices();
     const counts = { keep: 0, skip: 0 };
-    state.modDecisions.forEach(item => { counts[item.status] += 1; });
+    const decisions = shownDecisions();
+    const authorCount = shownAuthors().length;
+    decisions.forEach(item => { counts[item.status] += 1; });
     const selected = MANAGE_VIEWS.has(elements.manageView.value) ? elements.manageView.value : "skip";
     if (elements.manageView.value !== selected) elements.manageView.value = selected;
     const showAll = selected === "all";
@@ -133,13 +180,14 @@
     const showMods = showAll || !showExcluded;
     const optionLabels = {
       skip: `Skipped mods (${counts.skip.toLocaleString()})`,
-      excluded: `Excluded authors / blocked (${state.blockedAuthors.length.toLocaleString()})`,
+      excluded: `Excluded authors / blocked (${authorCount.toLocaleString()})`,
       keep: `Kept mods (${counts.keep.toLocaleString()})`,
-      decisions: `All mod decisions (${state.modDecisions.length.toLocaleString()})`,
+      decisions: `All mod decisions (${decisions.length.toLocaleString()})`,
       all: "All lists"
     };
     for (const option of elements.manageView.options) option.textContent = optionLabels[option.value];
-    elements.summary.textContent = `${state.blockedAuthors.length} excluded · ${counts.keep} keep · ${counts.skip} skip`;
+    elements.summary.textContent = `${authorCount} excluded · ${counts.keep} keep · ${counts.skip} skip`;
+    elements.summary.title = selectedGame === ALL_GAMES ? "All games" : Core.gameName(selectedGame);
     elements.showPageStatus.checked = state.settings.showPageStatus;
     elements.restoreSnapshot.disabled = !recoveryEntry && (!recoverySnapshot || !recoverySnapshot.state);
     elements.apiKeyStatus.textContent = apiKeyConfigured ? "API key configured" : "API key not configured";
@@ -151,9 +199,9 @@
     elements.manageViewHelp.textContent = showAll
       ? "Showing every saved list."
       : selected === "excluded"
-      ? `${state.blockedAuthors.length.toLocaleString()} blocked / excluded authors.`
+      ? `${authorCount.toLocaleString()} blocked / excluded authors.`
       : selected === "decisions"
-          ? `${state.modDecisions.length.toLocaleString()} saved mod decisions.`
+          ? `${decisions.length.toLocaleString()} saved mod decisions.`
           : `${counts[selected].toLocaleString()} ${STATUS_NOUNS[selected] || selected} mods.`;
 
     return { selected, showAll, showExcluded };
@@ -187,13 +235,18 @@
   document.getElementById("add-author-form").addEventListener("submit", async event => {
     event.preventDefault();
     const input = document.getElementById("author-name");
-    if (Core.authorHasKeptMod(state, { username: input.value })) {
-      setStatus("That author cannot be excluded because one of their mods is kept.", true);
+    if (selectedGame === ALL_GAMES) {
+      setStatus("Choose one game first. An exclusion applies to a single game.", true);
       return;
     }
-    await persist(Core.blockAuthor(state, { username: input.value }, "manual"));
+    const game = selectedGame;
+    if (Core.authorHasKeptMod(state, { username: input.value }, game)) {
+      setStatus(`That author cannot be excluded because one of their ${Core.gameName(game)} mods is kept.`, true);
+      return;
+    }
+    await persist(Core.blockAuthor(state, { username: input.value }, "manual", game));
     input.value = "";
-    setStatus("Author excluded.");
+    setStatus(`Author excluded in ${Core.gameName(game)}.`);
   });
 
   document.addEventListener("click", async event => {
@@ -202,12 +255,12 @@
     const entryType = button.dataset.removeType;
     const entryKey = button.dataset.removeKey;
     const source = entryType === "author"
-      ? state.blockedAuthors
+      ? Core.allBlockedAuthors(state)
       : state.modDecisions;
-    const entry = source.find(item => entryType === "mod" ? item.key === entryKey : Core.authorKey(item) === entryKey);
+    const entry = source.find(item => entryType === "mod" ? item.key === entryKey : Core.authorEntryKey(item) === entryKey);
     if (!entry) return;
 
-    if (entryType === "author") state = { ...state, blockedAuthors: source.filter(item => Core.authorKey(item) !== entryKey) };
+    if (entryType === "author") state = withAuthors(source.filter(item => Core.authorEntryKey(item) !== entryKey));
     else state = { ...state, modDecisions: source.filter(item => item.key !== entryKey) };
 
     recoveryEntry = { createdAt: new Date().toISOString(), entryType, operation: "restore", entry };
@@ -226,6 +279,11 @@
 
   elements.manageView.addEventListener("change", () => {
     browser.storage.local.set({ manageView: elements.manageView.value }).catch(() => {});
+    render();
+  });
+  elements.manageGame.addEventListener("change", () => {
+    selectedGame = elements.manageGame.value;
+    browser.storage.local.set({ manageGame: selectedGame }).catch(() => {});
     render();
   });
   elements.showPageStatus.addEventListener("change", () => persist({
@@ -276,7 +334,7 @@
 
   document.getElementById("export-public-blocklist").addEventListener("click", () => {
     download("nexus-local-curator-community-blocklist.csv", Core.publicBlocklistCsv(state), "text/csv;charset=utf-8");
-    setStatus(`Exported ${state.blockedAuthors.length} excluded authors. Mod decisions, recovery data, and the API key were not included.`);
+    setStatus(`Exported ${Core.allBlockedAuthors(state).length} excluded authors. Mod decisions, recovery data, and the API key were not included.`);
   });
 
   document.getElementById("export-diagnostics").addEventListener("click", async () => {
@@ -299,12 +357,12 @@
       const action = recoveryEntry;
       if (!confirm(`${action.operation === "restore" ? "Restore" : "Remove"} the last changed entry?`)) return;
       const source = action.entryType === "author"
-        ? state.blockedAuthors
+        ? Core.allBlockedAuthors(state)
         : state.modDecisions;
-      const key = action.entryType === "mod" ? action.entry.key : Core.authorKey(action.entry);
-      const without = source.filter(item => (action.entryType === "mod" ? item.key : Core.authorKey(item)) !== key);
+      const key = action.entryType === "mod" ? action.entry.key : Core.authorEntryKey(action.entry);
+      const without = source.filter(item => (action.entryType === "mod" ? item.key : Core.authorEntryKey(item)) !== key);
       const next = action.operation === "restore" ? [...without, action.entry] : without;
-      if (action.entryType === "author") state = { ...state, blockedAuthors: next };
+      if (action.entryType === "author") state = withAuthors(next);
       else state = { ...state, modDecisions: next };
       recoveryEntry = { ...action, createdAt: new Date().toISOString(), operation: action.operation === "restore" ? "remove" : "restore" };
       render();
@@ -349,9 +407,8 @@
       : null;
     state = Core.stateFromStorage(items);
     if (MANAGE_VIEWS.has(items.manageView)) elements.manageView.value = items.manageView;
-    const journalKeys = Object.keys(items).filter(key =>
-      key.startsWith(Core.AUTHOR_DECISION_PREFIX) || key.startsWith(Core.MOD_DECISION_PREFIX)
-    );
+    if (items.manageGame === ALL_GAMES || Core.savedGames(state).includes(items.manageGame)) selectedGame = items.manageGame;
+    const journalKeys = Object.keys(items).filter(Core.isDecisionKey);
     const migrationNeeded = items.schemaVersion !== Core.SCHEMA_VERSION || Object.prototype.hasOwnProperty.call(items, "blockedMods");
     const migrationSnapshot = migrationNeeded
       ? { createdAt: new Date().toISOString(), state: Core.normaliseState(items) }

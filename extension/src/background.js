@@ -9,8 +9,7 @@ const REQUEST_TIMEOUT_MS = 15000;
 const MAX_STREAM_SOURCE_PAGES = 50;
 const MAX_STREAM_SCAN_MS = 120000;
 const APP_VERSION = browser.runtime.getManifest().version;
-const AUTHOR_DECISION_PREFIX = "nlcAuthorDecision:";
-const MOD_DECISION_PREFIX = "nlcModDecision:";
+const MOD_DECISION_PREFIX = Core.MOD_DECISION_PREFIX;
 let pendingLocalPersistence = new Map();
 let pendingLocalPersistenceWaiters = [];
 let localPersistenceTimer = null;
@@ -219,23 +218,6 @@ async function fetchCuratedMods(request, apiKeyOverride) {
   };
 }
 
-function createBackgroundAuthorIndex(authors) {
-  const index = { userIds: new Set(), usernames: new Set() };
-  for (const author of Array.isArray(authors) ? authors : []) {
-    const userId = String(author && author.userId || "").trim();
-    const username = String(author && author.username || "").trim().toLocaleLowerCase();
-    if (userId) index.userIds.add(userId);
-    if (username) index.usernames.add(username);
-  }
-  return index;
-}
-
-function backgroundAuthorIndexHas(index, author) {
-  const userId = String(author && author.userId || "").trim();
-  const username = String(author && author.username || "").trim().toLocaleLowerCase();
-  return Boolean((userId && index.userIds.has(userId)) || (username && index.usernames.has(username)));
-}
-
 function combineLocalStorageSnapshot(stored) {
   return { ...stored, ...Object.fromEntries(pendingLocalPersistence) };
 }
@@ -243,20 +225,20 @@ function combineLocalStorageSnapshot(stored) {
 async function readLocalFilterSnapshot() {
   const stored = combineLocalStorageSnapshot(await browser.storage.local.get(null));
   const localState = Core.stateFromStorage(stored);
-  const blockedIndex = createBackgroundAuthorIndex(localState.blockedAuthors);
+  const blockedIndexes = Core.createGameAuthorIndexes(Core.allBlockedAuthors(localState));
   const modStatuses = new Map();
   for (const mod of localState.modDecisions) {
     const key = `${String(mod.game || "unknown").trim().toLocaleLowerCase()}:${String(mod.modId || "").trim()}`;
     const status = String(mod.status || "").toLocaleLowerCase();
     modStatuses.set(key, status === "skip" ? "skip" : "keep");
   }
-  return { blockedIndex, modStatuses };
+  return { blockedIndexes, modStatuses };
 }
 
 function backgroundModStatus(snapshot, mod) {
   const exact = `${String(mod.game || "unknown").trim().toLocaleLowerCase()}:${String(mod.modId || "").trim()}`;
-  const unknown = `unknown:${String(mod.modId || "").trim()}`;
-  return snapshot.modStatuses.get(exact) || snapshot.modStatuses.get(unknown) || "";
+  const legacy = Core.decisionGame(mod) === Core.DEFAULT_GAME ? `unknown:${String(mod.modId || "").trim()}` : "";
+  return snapshot.modStatuses.get(exact) || snapshot.modStatuses.get(legacy) || "";
 }
 
 function batchJobKey(sender) {
@@ -301,7 +283,7 @@ async function fetchCuratedBatch(request, sender) {
       for (; index < sourceNodes.length; index += 1) {
         const node = sourceNodes[index];
         const mod = ApiCore.normaliseApiMod(node, request.gameDomainName);
-        const blocked = backgroundAuthorIndexHas(filterSnapshot.blockedIndex, mod.author);
+        const blocked = Core.gameAuthorIndexHas(filterSnapshot.blockedIndexes, mod.author, mod.game);
         const modStatus = backgroundModStatus(filterSnapshot, mod);
         const modVisible = !modStatus || (request.showSkipped && modStatus === "skip") || (request.showKept && modStatus === "keep");
         if ((request.showBlocked || !blocked) && modVisible) {
@@ -563,7 +545,8 @@ function persistEnrichedKeepJournals(stored, authors) {
 
 // The owner's Include click, as data: one `included` journal entry under the
 // author's key. Null when no block is on record, so repeats change nothing.
-function includeDecisionFor(records, requested) {
+// `records` are the blocks of `game` only, so other games are never touched.
+function includeDecisionFor(records, requested, game) {
   const matches = records.filter(record => Core.authorsMatch(record, requested));
   if (!matches.length) return null;
   const userId = String(requested.userId || (matches.find(record => record.userId) || {}).userId || "").trim();
@@ -573,9 +556,33 @@ function includeDecisionFor(records, requested) {
     username,
     userId,
     addedAt: new Date().toISOString(),
-    sourceUrl: userId ? `https://www.nexusmods.com/users/${encodeURIComponent(userId)}` : keepAuthorProfileUrl({ username, userId })
+    sourceUrl: userId ? `https://www.nexusmods.com/users/${encodeURIComponent(userId)}` : keepAuthorProfileUrl({ username, userId }),
+    ...gameField(game)
   };
   return { key: Core.authorDecisionStorageKey(author), author };
+}
+
+// Skyrim SE rows carry no game, like every exclusion saved before schema 7.
+function gameField(game) {
+  return Core.normaliseGame(game) && Core.normaliseGame(game) !== Core.DEFAULT_GAME ? { game: Core.normaliseGame(game) } : {};
+}
+
+// The author blocks on record per game, read once per game and then edited in
+// memory as decisions of the same batch are applied.
+function blockRecordsByGame(stored) {
+  const byGame = new Map();
+  return {
+    get(game) {
+      if (!byGame.has(game)) byGame.set(game, Core.recordedAuthorBlocks(stored, game));
+      return byGame.get(game);
+    },
+    add(game, author) {
+      this.get(game).push(author);
+    },
+    remove(game, author) {
+      byGame.set(game, this.get(game).filter(record => !Core.authorsMatch(record, author)));
+    }
+  };
 }
 
 // Keep protection. Without options it is the install-time pass over every
@@ -585,14 +592,14 @@ function includeDecisionFor(records, requested) {
 async function reconcileKeepProtection(options = {}) {
   const scope = options.modKeys instanceof Set ? options.modKeys : null;
   const stored = combineLocalStorageSnapshot(await browser.storage.local.get(null));
-  const rawBlockedCount = Array.isArray(stored.blockedAuthors) ? stored.blockedAuthors.length : 0;
+  const rawBlockedCount = Core.allBlockedAuthors(stored).length;
   let state = Core.stateFromStorage(stored);
   const inScope = decision => decision.status === "keep" && (!scope || scope.has(decision.key));
   const lacksAuthor = decision => inScope(decision) && !decision.author && !decision.authorUserId;
   let resolved = 0;
   let failures = [];
   const lookedUp = new Map();
-  const blockRecords = Core.recordedAuthorBlocks(stored);
+  const blockRecords = blockRecordsByGame(stored);
   // The install pass must not surface a deliberately excluded author's whole
   // catalogue: Keep protection unblocks the entire author, so a historical
   // Keep whose author still has a block on record stays without an author and
@@ -603,7 +610,7 @@ async function reconcileKeepProtection(options = {}) {
       if (!lacksAuthor(decision) || held.has(decision.key)) return decision;
       const author = found.get(decision.key);
       if (!author) return decision;
-      if (!scope && blockRecords.some(record => Core.authorsMatch(record, author) ||
+      if (!scope && blockRecords.get(Core.decisionGame(decision)).some(record => Core.authorsMatch(record, author) ||
         (author.credit && Core.authorsMatch(record, { username: author.credit, userId: "" })))) {
         held.add(decision.key);
         return decision;
@@ -636,18 +643,18 @@ async function reconcileKeepProtection(options = {}) {
   const writes = persistEnrichedKeepJournals(stored, lookedUp);
   let includedAuthors = 0;
   if (scope) {
-    let records = blockRecords;
     for (const decision of state.modDecisions) {
       if (!inScope(decision)) continue;
+      const game = Core.decisionGame(decision);
       const uploader = Core.decisionAuthor(decision);
       const credit = String(lookedUp.get(decision.key) && lookedUp.get(decision.key).credit || "").trim();
       const candidates = [uploader];
       if (credit && !Core.authorsMatch({ username: credit }, uploader)) candidates.push({ username: credit, userId: "" });
       for (const candidate of candidates) {
         if (!candidate.username && !candidate.userId) continue;
-        const include = includeDecisionFor(records, candidate);
+        const include = includeDecisionFor(blockRecords.get(game), candidate, game);
         if (!include) continue;
-        records = records.filter(record => !Core.authorsMatch(record, include.author));
+        blockRecords.remove(game, include.author);
         includedAuthors += 1;
         writes.push(persistLocalDelta({ key: include.key, value: { kind: "author", status: "included", author: include.author, sourceId: "keep-protection" } }));
       }
@@ -659,7 +666,7 @@ async function reconcileKeepProtection(options = {}) {
   const report = {
     schemaVersion: Core.SCHEMA_VERSION,
     completedAt: new Date().toISOString(),
-    removedExcludedAuthors: Math.max(0, rawBlockedCount - state.blockedAuthors.length),
+    removedExcludedAuthors: Math.max(0, rawBlockedCount - Core.allBlockedAuthors(state).length),
     enrichedKeepDecisions: resolved,
     includedAuthors,
     heldForBlockedAuthors: held.size,
@@ -703,11 +710,16 @@ function recordPerformanceDiagnostic(value) {
 function persistLocalDelta(message) {
   const key = String(message && message.key || "");
   const value = message && message.value;
-  const validPrefix = key.startsWith(AUTHOR_DECISION_PREFIX) || key.startsWith(MOD_DECISION_PREFIX);
-  if (!validPrefix || key.length > 512 || !value || typeof value !== "object") {
+  const isAuthor = Core.isAuthorDecisionKey(key);
+  const authorGame = Core.authorGame(value && value.author);
+  // An author entry must be stored under its own game, or the exclusion would
+  // silently apply to a different one.
+  const gameMatches = !isAuthor ||
+    (key.startsWith(Core.AUTHOR_DECISION_PREFIX) === (authorGame === Core.DEFAULT_GAME) && Core.isGameSlug(authorGame));
+  if (!Core.isDecisionKey(key) || !gameMatches || key.length > 512 || !value || typeof value !== "object") {
     return Promise.resolve({ ok: false, error: "Invalid local decision." });
   }
-  const safeValue = key.startsWith(AUTHOR_DECISION_PREFIX)
+  const safeValue = isAuthor
     ? {
         kind: "author",
         status: value.status === "included" || value.status === "reviewed" ? "included" : "blocked",
@@ -715,7 +727,8 @@ function persistLocalDelta(message) {
           username: String(value.author && value.author.username || ""),
           userId: String(value.author && value.author.userId || ""),
           addedAt: String(value.author && value.author.addedAt || new Date().toISOString()),
-          sourceUrl: String(value.author && value.author.sourceUrl || "")
+          sourceUrl: String(value.author && value.author.sourceUrl || ""),
+          ...gameField(authorGame)
         },
         sourceId: String(value.sourceId || "")
       }
@@ -778,19 +791,13 @@ function persistStreamCursor(message) {
   return cursorPersistenceTail.then(() => ({ ok: true }), error => ({ ok: false, error: error.message }));
 }
 
-function authorEntryKey(author) {
-  const userId = String(author && author.userId || "").trim();
-  if (userId) return `id:${userId}`;
-  return `name:${String(author && author.username || "").trim().toLocaleLowerCase()}`;
-}
-
 function modEntryKey(mod) {
   if (mod && mod.key) return String(mod.key);
   return `${String(mod && mod.game || "unknown").trim().toLocaleLowerCase()}:${String(mod && mod.modId || "").trim()}`;
 }
 
 function manageEntryKey(type, entry) {
-  return type === "mod" ? modEntryKey(entry) : authorEntryKey(entry);
+  return type === "mod" ? modEntryKey(entry) : Core.authorEntryKey(entry);
 }
 
 function queueManageOperation(message) {
@@ -817,19 +824,21 @@ async function flushManageOperations() {
     return;
   }
   try {
-    const stored = await browser.storage.local.get(["blockedAuthors", "modDecisions"]);
-    const lists = {
-      author: Array.isArray(stored.blockedAuthors) ? stored.blockedAuthors : [],
-      mod: Array.isArray(stored.modDecisions) ? stored.modDecisions : []
-    };
+    const stored = await browser.storage.local.get(["blockedAuthors", "gameBlockedAuthors", "modDecisions"]);
+    const lists = Object.fromEntries(["blockedAuthors", "gameBlockedAuthors", "modDecisions"]
+      .map(name => [name, Array.isArray(stored[name]) ? stored[name] : []]));
+    const listFor = item => item.type === "mod"
+      ? "modDecisions"
+      : Core.authorGame(item.entry) === Core.DEFAULT_GAME ? "blockedAuthors" : "gameBlockedAuthors";
     const changed = new Set();
     let recoveryEntry = null;
     for (const item of operations) {
-      const list = lists[item.type];
+      const listName = listFor(item);
+      const list = lists[listName];
       const index = list.findIndex(entry => manageEntryKey(item.type, entry) === item.key);
       if (item.operation === "remove" && index >= 0) list.splice(index, 1);
       if (item.operation === "restore" && index < 0) list.push(item.entry);
-      changed.add(item.type);
+      changed.add(listName);
       recoveryEntry = {
         createdAt: new Date().toISOString(),
         entryType: item.type,
@@ -838,8 +847,7 @@ async function flushManageOperations() {
       };
     }
     const update = { recoveryEntry };
-    if (changed.has("author")) update.blockedAuthors = lists.author;
-    if (changed.has("mod")) update.modDecisions = lists.mod;
+    for (const listName of changed) update[listName] = lists[listName];
     await browser.storage.local.set(update);
   } catch (error) {
     pendingManageOperations = [...operations, ...pendingManageOperations];
@@ -915,7 +923,10 @@ async function initialiseRelayDelivery() {
 // Protocol 2 adds `included` rows (owner Unexclude). The relay shows older
 // extensions only the `blocked` rows, so they can never acknowledge, and so
 // drop, an Unexclude they cannot apply.
-const AUTHOR_RELAY_PROTOCOL = "2";
+// Protocol 3 honours an optional `author.game` slug. Rows without one are
+// Skyrim SE. The queue scripts refuse another game until protocol 3 polls,
+// because an older extension would exclude that author in every game.
+const AUTHOR_RELAY_PROTOCOL = "3";
 
 function authorRelayHeaders() {
   return { "X-NLC-Author-Relay": "1", "X-NLC-Author-Protocol": AUTHOR_RELAY_PROTOCOL, "X-NLC-Extension-Version": APP_VERSION };
@@ -931,7 +942,7 @@ async function pollRelayAuthorDecisions() {
   }
   const stored = combineLocalStorageSnapshot(await browser.storage.local.get(null));
   const state = Core.stateFromStorage(stored);
-  let records = Core.recordedAuthorBlocks(stored);
+  const records = blockRecordsByGame(stored);
   const includedThisBatch = [];
   const writes = [];
   let protectedCount = 0;
@@ -942,32 +953,34 @@ async function pollRelayAuthorDecisions() {
     const userId = String(input && input.userId || "").trim();
     const username = String(input && input.username || "").trim();
     const queuedAt = Date.parse(decision && decision.queuedAt || "");
-    if (!Number.isFinite(queuedAt) || username.length > 200) continue;
+    const game = Core.authorGame(input);
+    if (!Number.isFinite(queuedAt) || username.length > 200 || !Core.isGameSlug(game)) continue;
     if (decision.status === "included") {
       if ((userId && !/^[1-9]\d*$/.test(userId)) || (!userId && !username)) continue;
-      const include = includeDecisionFor(records, { username, userId });
+      const include = includeDecisionFor(records.get(game), { username, userId }, game);
       if (!include) {
         notBlockedCount += 1;
         continue;
       }
-      records = records.filter(record => !Core.authorsMatch(record, include.author));
+      records.remove(game, include.author);
       includedThisBatch.push(include.author);
       includedCount += 1;
       writes.push(persistLocalDelta({ key: include.key, value: { kind: "author", status: "included", author: include.author, sourceId: "author-curation-relay" } }));
       continue;
     }
     if (!/^[1-9]\d*$/.test(userId) || !username || decision.status !== "blocked") continue;
-    const author = { username, userId, addedAt: new Date(queuedAt).toISOString(), sourceUrl: `https://www.nexusmods.com/users/${userId}` };
+    const author = { username, userId, addedAt: new Date(queuedAt).toISOString(), sourceUrl: `https://www.nexusmods.com/users/${userId}`, ...gameField(game) };
     const key = Core.authorDecisionStorageKey(author);
+    const sameAuthor = other => Boolean(other) && Core.authorGame(other) === game && Core.authorsMatch(other, author);
     const protectedJournal = Object.entries(stored).some(([entryKey, value]) =>
-      entryKey.startsWith(AUTHOR_DECISION_PREFIX) && value && Core.authorsMatch(value.author, author) &&
-      (["included", "reviewed"].includes(value.status) || Date.parse(value.author && value.author.addedAt || "") > queuedAt)
-    ) || includedThisBatch.some(included => Core.authorsMatch(included, author));
-    if (protectedJournal || Core.authorHasKeptMod(state, author)) {
+      sameAuthor(Core.journalAuthor(entryKey, value)) &&
+      (["included", "reviewed"].includes(value.status) || Date.parse(value.author.addedAt || "") > queuedAt)
+    ) || includedThisBatch.some(sameAuthor);
+    if (protectedJournal || Core.authorHasKeptMod(state, author, game)) {
       protectedCount += 1;
       continue;
     }
-    records.push(author);
+    records.add(game, author);
     writes.push(persistLocalDelta({ key, value: { kind: "author", status: "blocked", author, sourceId: "author-curation-relay" } }));
   }
   const results = await Promise.all(writes);

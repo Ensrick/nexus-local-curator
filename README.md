@@ -11,6 +11,7 @@ Normal Nexus-page filtering does not require an API key. The review stream uses 
 
 ## Features
 
+- **Every list belongs to one game.** Excluding an author, keeping a mod, or skipping a mod on a 7 Days to Die page affects 7 Days to Die only. Exclusions saved before version 0.18.0 apply to Skyrim Special Edition only. A Keep protects its author from **Exclude** in the same game only, page counts show the current game's lists, and **Manage** has a **Game** menu. A game without any saved entries shows Nexus's own page unchanged.
 - Version0.16.1 adds the assistant's local-file/refresh author-exclusion bridge. Write approved authors with `scripts/queue-author-decisions.py`, refresh Nexus, and verify browser acknowledgement/readback. See [the exact protocol](scripts/RELAY.md). Older installed versions require one signed extension update, not a Firefox restart. No private lists are bundled in the extension.
 
 - State-aware **Exclude/Include**, **Keep/Unkeep**, and **Skip/Unskip** toggles directly on Nexus mod cards.
@@ -37,7 +38,7 @@ Normal Nexus-page filtering does not require an API key. The review stream uses 
 - Author profile catalogues remain visible for excluded authors, while individually kept and skipped mods obey their respective Show controls.
 - Normal grid reflow with no empty card-sized gaps.
 - Separate counts for excluded authors, skipped mods, and kept mods.
-- CSV export/import for long-lived curation data.
+- CSV export/import for long-lived curation data. The `game` column names each exclusion's game; rows without one import as Skyrim Special Edition.
 - JSON full backup.
 - Automatic last-change recovery snapshot with one-click restoration.
 - A guarded Firefox-page queue for clearing Nexus's existing ignored-user list with selectable pacing and server-confirmed progress.

@@ -5,8 +5,9 @@
   const ApiCore = globalThis.NexusCuratorApiCore;
   const TILE_SELECTOR = '[data-e2eid="mod-tile"]';
   let state = Core.defaultState();
-  let blockedAuthorIndex = Core.createAuthorIndex(state.blockedAuthors);
-  let keptAuthorIndex = Core.createKeptAuthorIndex(state);
+  // Exclusions and Keep protection apply only in their own game: game -> index.
+  let blockedAuthorIndexes = new Map();
+  let keptAuthorIndexes = new Map();
   let scheduled = null;
   let applying = false;
   let showKept = false;
@@ -92,16 +93,16 @@
   }
 
   function rebuildAuthorIndexes() {
-    blockedAuthorIndex = Core.createAuthorIndex(state.blockedAuthors);
-    keptAuthorIndex = Core.createKeptAuthorIndex(state);
+    blockedAuthorIndexes = Core.createGameAuthorIndexes(Core.allBlockedAuthors(state));
+    keptAuthorIndexes = Core.createKeptAuthorIndexes(state);
   }
 
-  function isAuthorBlocked(author) {
-    return Core.authorIndexHas(blockedAuthorIndex, author);
+  function isAuthorBlocked(author, game) {
+    return Core.gameAuthorIndexHas(blockedAuthorIndexes, author, game);
   }
 
-  function isAuthorProtected(author) {
-    return Core.authorIndexHas(keptAuthorIndex, author);
+  function isAuthorProtected(author, game) {
+    return Core.gameAuthorIndexHas(keptAuthorIndexes, author, game);
   }
 
   async function loadState() {
@@ -184,27 +185,30 @@
     if (username) index.usernames[present ? "add" : "delete"](username);
   }
 
-  function applyAuthorDecisionLocally(status, author) {
+  function applyAuthorDecisionLocally(status, author, game) {
     const item = {
       username: String(author && author.username || "").trim(),
       userId: String(author && author.userId || "").trim(),
       addedAt: new Date().toISOString(),
       sourceUrl: String(author && (author.profileUrl || author.sourceUrl) || location.href)
     };
+    if (game !== Core.DEFAULT_GAME) item.game = game;
+    const target = game === Core.DEFAULT_GAME ? state.blockedAuthors : state.gameBlockedAuthors;
+    const sameEntry = value => Core.authorGame(value) === game && Core.authorsMatch(value, item);
+    if (!blockedAuthorIndexes.has(game)) blockedAuthorIndexes.set(game, Core.createAuthorIndex([]));
+    const targetIndex = blockedAuthorIndexes.get(game);
     if (status === "included") {
-      for (let position = state.blockedAuthors.length - 1; position >= 0; position -= 1) {
-        if (!Core.authorsMatch(state.blockedAuthors[position], item)) continue;
-        setAuthorIndexValue(blockedAuthorIndex, state.blockedAuthors[position], false);
-        state.blockedAuthors.splice(position, 1);
+      for (let position = target.length - 1; position >= 0; position -= 1) {
+        if (!sameEntry(target[position])) continue;
+        setAuthorIndexValue(targetIndex, target[position], false);
+        target.splice(position, 1);
       }
       curatedRefreshNotBefore = Date.now() + 8000;
       return item;
     }
-    const target = state.blockedAuthors;
-    const targetIndex = blockedAuthorIndex;
     let storedItem = item;
     if (Core.authorIndexHas(targetIndex, item)) {
-      const existing = target.find(value => Core.authorsMatch(value, item));
+      const existing = target.find(sameEntry);
       if (existing) {
         Object.assign(existing, item);
         storedItem = existing;
@@ -226,8 +230,9 @@
   }
 
   function ensureControls(tile, mod, decision) {
-    const blocked = isAuthorBlocked(mod.author);
-    const protectedByKeep = isAuthorProtected(mod.author);
+    const blocked = isAuthorBlocked(mod.author, mod.game);
+    const protectedByKeep = isAuthorProtected(mod.author, mod.game);
+    const game = Core.gameName(mod.game);
     let controls = tile.querySelector(":scope > .nlc-controls");
     if (!controls) {
       controls = document.createElement("div");
@@ -267,10 +272,10 @@
       else block.dataset.nlcAction = blocked ? "unblock-author" : "block-author";
       block.setAttribute("aria-pressed", blocked ? "true" : "false");
       block.title = protectedByKeep
-        ? `Exclude is unavailable because you kept a mod by ${mod.author.username || "this author"}`
+        ? `Exclude is unavailable because you kept a ${game} mod by ${mod.author.username || "this author"}`
         : blocked
-          ? `Remove ${mod.author.username || "this author"} from the excluded-author list`
-          : `Exclude ${mod.author.username || "this author"} because you want none of their mods`;
+          ? `Remove ${mod.author.username || "this author"} from the excluded authors for ${game}`
+          : `Exclude ${mod.author.username || "this author"} in ${game} only, because you want none of their mods`;
     }
   }
 
@@ -282,8 +287,16 @@
     return button;
   }
 
-  function decisionCount(status) {
-    return state.modDecisions.filter(decision => decision.status === status).length;
+  function decisionCount(status, game) {
+    return state.modDecisions.filter(decision =>
+      decision.status === status && (!game || Core.decisionGame(decision) === game)
+    ).length;
+  }
+
+  function excludedAuthorCount(game) {
+    if (game === Core.DEFAULT_GAME) return state.blockedAuthors.length;
+    if (!game) return state.blockedAuthors.length + state.gameBlockedAuthors.length;
+    return state.gameBlockedAuthors.filter(author => Core.authorGame(author) === game).length;
   }
 
   function displayedCuratedPage() {
@@ -331,10 +344,14 @@
     skippedButton.textContent = showSkipped ? "Hide Skipped" : "Show Skipped";
     skippedButton.setAttribute("aria-pressed", showSkipped ? "true" : "false");
     const shown = total - counts.totalHidden;
+    // Pages that belong to no single game, such as an author's profile, show
+    // the totals of every game.
+    const game = pageGame();
+    badge.title = game ? `Your lists for ${Core.gameName(game)}` : "Your lists for all games";
     const pageText = curatedTotal == null ? "" : ` · batch ${curatedBatchNumber.toLocaleString()} · ${sourcePageRangeText()}`;
     badge.querySelector(".nlc-status-text").textContent =
-      `${shown.toLocaleString()} shown · ${state.blockedAuthors.length.toLocaleString()} excluded authors` +
-      ` · ${decisionCount("keep").toLocaleString()} kept mods · ${decisionCount("skip").toLocaleString()} skipped mods${pageText}` +
+      `${shown.toLocaleString()} shown · ${excludedAuthorCount(game).toLocaleString()} excluded authors` +
+      ` · ${decisionCount("keep", game).toLocaleString()} kept mods · ${decisionCount("skip", game).toLocaleString()} skipped mods${pageText}` +
       (curatedLoading ? " · loading filtered catalogue" : "") +
       (curatedError ? ` · ${curatedError}` : "");
   }
@@ -378,6 +395,14 @@
   function listingGame() {
     const match = location.pathname.match(/^\/games\/([^/]+)\/mods\/?$/i);
     return match ? decodeURIComponent(match[1]).toLocaleLowerCase() : "";
+  }
+
+  function pageGame() {
+    const listing = listingGame();
+    if (listing) return listing;
+    const match = location.pathname.match(/^\/(?:games\/)?([^/]+)\/(?:mods|collections|users|search)(?:\/|$)/i);
+    const game = match ? decodeURIComponent(match[1]).toLocaleLowerCase() : "";
+    return ["games", "profile", "users"].includes(game) ? "" : game;
   }
 
   function isAuthorCataloguePage() {
@@ -616,6 +641,7 @@
     tile.dataset.e2eid = "mod-tile";
     tile.dataset.nlcApiTile = "true";
     tile.dataset.nlcOwned = "true";
+    tile.dataset.nlcModKey = mod.key;
     tile.dataset.nlcAuthorId = mod.author.userId || "";
     tile.dataset.nlcAuthorName = String(mod.author.username || "").trim().toLocaleLowerCase();
 
@@ -878,7 +904,7 @@
 
   function sourceNodeIsVisible(node, gameDomainName) {
     const mod = ApiCore.normaliseApiMod(node, gameDomainName);
-    const blocked = Core.authorIndexHas(blockedAuthorIndex, mod.author);
+    const blocked = isAuthorBlocked(mod.author, mod.game);
     const decision = Core.decisionFor(state, mod);
     const decisionVisible = !decision || (showSkipped && decision.status === "skip") || (showKept && decision.status === "keep");
     return (showBlocked || !blocked) && decisionVisible;
@@ -926,8 +952,13 @@
   }
 
   function shouldUseCuratedCatalogue() {
-    return Boolean(ApiCore && apiKeyConfigured && listingGame()) &&
-      Boolean(state.blockedAuthors.length || state.modDecisions.length);
+    // A game with no exclusions or decisions of its own has nothing to filter,
+    // so Nexus's own page is left alone.
+    const game = listingGame();
+    return Boolean(ApiCore && apiKeyConfigured && game) && (
+      excludedAuthorCount(game) > 0 ||
+      state.modDecisions.some(decision => Core.decisionGame(decision) === game)
+    );
   }
 
   function recordDiagnostics(request, response, error) {
@@ -947,9 +978,9 @@
       filters: request.filters,
       apiKeyConfigured,
       listCounts: {
-        excludedAuthors: state.blockedAuthors.length,
-        skippedMods: decisionCount("skip"),
-        keptMods: decisionCount("keep")
+        excludedAuthors: excludedAuthorCount(request.gameDomainName),
+        skippedMods: decisionCount("skip", request.gameDomainName),
+        keptMods: decisionCount("keep", request.gameDomainName)
       },
       response: response && response.ok ? {
         returnedMods: Array.isArray(response.nodes) ? response.nodes.length : 0,
@@ -1282,7 +1313,7 @@
           (decision.status === "keep" && !showKept) ||
           (decision.status === "skip" && !showSkipped)
         ));
-        const shouldHide = (!authorCatalogue && isAuthorBlocked(mod.author) && !showBlocked) || decidedHidden;
+        const shouldHide = (!authorCatalogue && isAuthorBlocked(mod.author, mod.game) && !showBlocked) || decidedHidden;
         tile.classList.toggle("nlc-hidden", shouldHide);
         if (!shouldHide) ensureControls(tile, mod, decision);
       }
@@ -1294,7 +1325,7 @@
         totalHidden: hidden,
         excludedAuthorMods: tiles.filter(tile => {
           const mod = Core.readModTile(tile);
-          return mod && isAuthorBlocked(mod.author);
+          return mod && isAuthorBlocked(mod.author, mod.game);
         }).length
       };
       updatePageStatus(tiles.length, counts);
@@ -1390,7 +1421,7 @@
     return tile ? { tile, mod: Core.readModTile(tile) } : { tile: null, mod: null };
   }
 
-  function hideTilesForAuthor(author) {
+  function hideTilesForAuthor(author, game) {
     if (isAuthorCataloguePage()) {
       scheduleApply(0);
       return;
@@ -1402,6 +1433,7 @@
     const userId = String(author && author.userId || "").trim();
     const username = String(author && author.username || "").trim().toLocaleLowerCase();
     for (const candidate of tiles) {
+      if (!String(candidate.dataset.nlcModKey || "").startsWith(`${game}:`)) continue;
       const sameId = userId && candidate.dataset.nlcAuthorId === userId;
       const sameName = username && candidate.dataset.nlcAuthorName === username;
       if (sameId || sameName) candidate.classList.add("nlc-hidden");
@@ -1432,8 +1464,19 @@
     return { username, userId };
   }
 
-  function trackingCentreStatus(author) {
-    if (isAuthorBlocked(author)) return { label: "Blocked", className: "nlc-tracking-blocked" };
+  // The Tracking Centre can list several games at once, so each row uses the
+  // game of its own mod link and falls back to the page address.
+  function trackingCentreGame(row) {
+    for (const link of row.querySelectorAll('a[href*="/mods/"]')) {
+      const parsed = Core.parseModUrl(link.getAttribute("href"), location.href);
+      if (parsed) return parsed.game;
+    }
+    return pageGame();
+  }
+
+  function trackingCentreStatus(author, game) {
+    if (!game) return { label: "Unknown", className: "nlc-tracking-unknown" };
+    if (isAuthorBlocked(author, game)) return { label: "Blocked", className: "nlc-tracking-blocked" };
     if (author.username || author.userId) return { label: "Good", className: "nlc-tracking-good" };
     return { label: "Unknown", className: "nlc-tracking-unknown" };
   }
@@ -1465,7 +1508,7 @@
         const originalCells = Array.from(row.children).filter(cell => !cell.hasAttribute("data-nlc-tracking-status"));
         if (!originalCells.length || !originalCells[authorIndex]) continue;
         const author = trackingCentreAuthor(originalCells[authorIndex]);
-        const status = trackingCentreStatus(author);
+        const status = trackingCentreStatus(author, trackingCentreGame(row));
         let statusCell = row.querySelector("[data-nlc-tracking-status]");
         if (!statusCell) {
           statusCell = document.createElement("td");
@@ -1557,7 +1600,7 @@
     if (!mod) return;
     if (action === "block-author") {
       if (!mod.author.username && !mod.author.userId) return;
-      if (isAuthorProtected(mod.author)) {
+      if (isAuthorProtected(mod.author, mod.game)) {
         ensureControls(tile, mod, Core.decisionFor(state, mod));
         return;
       }
@@ -1565,15 +1608,15 @@
       if (!isAuthorCataloguePage()) tile.classList.add("nlc-hidden");
       const paintedAt = performance.now();
       const updateStartedAt = performance.now();
-      const author = applyAuthorDecisionLocally("blocked", mod.author);
-      hideTilesForAuthor(mod.author);
+      const author = applyAuthorDecisionLocally("blocked", mod.author, mod.game);
+      hideTilesForAuthor(mod.author, mod.game);
       enqueuePersistence(Core.authorDecisionStorageKey(author), { kind: "author", status: "blocked", author });
       reportActionPerformance(action, actionStartedAt, paintedAt, updateStartedAt);
     } else if (action === "unblock-author") {
       if (!mod.author.username && !mod.author.userId) return;
       target.disabled = true;
       const updateStartedAt = performance.now();
-      const author = applyAuthorDecisionLocally("included", mod.author);
+      const author = applyAuthorDecisionLocally("included", mod.author, mod.game);
       enqueuePersistence(Core.authorDecisionStorageKey(author), { kind: "author", status: "included", author });
       scheduleApply(0);
       reportActionPerformance(action, actionStartedAt, updateStartedAt, updateStartedAt);
@@ -1586,7 +1629,7 @@
     } else if (Core.VALID_STATUSES.has(action)) {
       if ((action === "keep" && !showKept) || (action === "skip" && !showSkipped)) tile.classList.add("nlc-hidden");
       const updateStartedAt = performance.now();
-      const wasBlocked = action === "keep" && isAuthorBlocked(mod.author);
+      const wasBlocked = action === "keep" && isAuthorBlocked(mod.author, mod.game);
       const next = Core.setDecision(state, mod, action);
       saveState(next);
       const decision = Core.decisionFor(next, mod);
@@ -1598,6 +1641,7 @@
           addedAt: new Date().toISOString(),
           sourceUrl: String(mod.author && (mod.author.profileUrl || mod.author.sourceUrl) || location.href)
         };
+        if (mod.game !== Core.DEFAULT_GAME) author.game = mod.game;
         enqueuePersistence(Core.authorDecisionStorageKey(author), { kind: "author", status: "included", author });
       }
       reportActionPerformance(action, actionStartedAt, updateStartedAt, updateStartedAt);
@@ -1630,14 +1674,14 @@
   browser.storage.onChanged.addListener((changes, area) => {
     if (area !== "local") return;
     const journalChanges = Object.entries(changes).filter(([key]) =>
-      key.startsWith(Core.AUTHOR_DECISION_PREFIX) || key.startsWith(Core.MOD_DECISION_PREFIX)
+      Core.isDecisionKey(key)
     );
     if (journalChanges.length) {
       if (journalChanges.every(([, change]) => change.newValue && change.newValue.sourceId === localSourceId)) return;
       loadState().catch(console.error);
       return;
     }
-    const stateKeys = ["schemaVersion", "blockedAuthors", "reviewedAuthors", "modDecisions", "settings", "blockedMods", "nexusApiKey"];
+    const stateKeys = ["schemaVersion", "blockedAuthors", "gameBlockedAuthors", "reviewedAuthors", "modDecisions", "settings", "blockedMods", "nexusApiKey"];
     if (stateKeys.some(key => Object.prototype.hasOwnProperty.call(changes, key))) loadState().catch(console.error);
   });
 

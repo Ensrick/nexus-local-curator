@@ -4,8 +4,15 @@ Also the shared row helpers for `author-decisions-pending.json`: `blocked`
 rows (queue-author-decisions.py) and `included` rows, the owner's Unexclude
 (queue-decisions.py include-author). Writers merge under the lock and never
 replace an undelivered batch wholesale.
+
+An exclusion belongs to one game. `author.game` names it; rows without one are
+Skyrim Special Edition, so the same author can wait once per game.
 """
-import contextlib,datetime,json,os,pathlib
+import contextlib,datetime,json,os,pathlib,re,urllib.request
+
+DEFAULT_GAME='skyrimspecialedition'
+GAME_PROTOCOL=3
+RELAY_HEALTH='http://127.0.0.1:38492/health'
 
 class QueueBusy(RuntimeError):
     pass
@@ -43,13 +50,41 @@ def row_author(row):
     author=author if isinstance(author,dict) else {}
     return str(author.get('userId') or '').strip(),str(author.get('username') or '').strip()
 
-def row_key(row):
-    uid,name=row_author(row)
-    return 'id:'+uid if uid else 'name:'+name.lower()
+def clean_game(value):
+    """The Nexus game slug, e.g. `7daystodie`; empty means Skyrim SE."""
+    game=str(value or '').strip().lower() or DEFAULT_GAME
+    if not re.fullmatch('[a-z0-9-]+',game):raise ValueError(f'Bad game {value!r}: use the name in the Nexus address, such as 7daystodie.')
+    return game
 
-def same_author(row,uid,name):
+def row_game(row):
+    author=row.get('author') if isinstance(row,dict) else None
+    return str((author if isinstance(author,dict) else {}).get('game') or '').strip().lower() or DEFAULT_GAME
+
+def game_field(game):
+    """Skyrim SE rows stay byte-identical to the format older tools expect."""
+    return {} if game==DEFAULT_GAME else {'game':game}
+
+def row_key(row):
+    uid,name=row_author(row);game=row_game(row)
+    return ('' if game==DEFAULT_GAME else game+'|')+('id:'+uid if uid else 'name:'+name.lower())
+
+def same_author(row,uid,name,game=DEFAULT_GAME):
     rid,rname=row_author(row)
-    return bool((uid and rid==uid) or (name and rname.lower()==name.lower()))
+    return row_game(row)==game and bool((uid and rid==uid) or (name and rname.lower()==name.lower()))
+
+def other_games_refusal(authors,health=None):
+    """Why rows for another game cannot be queued now, or '' when they can.
+
+    Extensions before protocol 3 ignore the game and would exclude the author
+    in Skyrim SE as well, so nothing is queued until a newer one is polling.
+    """
+    if all(clean_game(a.get('game'))==DEFAULT_GAME for a in authors):return ''
+    if health is None:
+        try:
+            with urllib.request.urlopen(RELAY_HEALTH,timeout=5) as response:health=json.load(response)
+        except (OSError,ValueError):return 'The relay is not answering /health; run relay-ensure.ps1 first. Nothing queued.'
+    if int(health.get('extension_author_protocol') or 0)>=GAME_PROTOCOL:return ''
+    return 'The installed extension does not separate authors by game (needs 0.18.0+). Nothing queued.'
 
 def read_rows(path):
     before=path.read_bytes() if path.exists() else None
@@ -92,14 +127,15 @@ def merge_includes(path,authors):
         queued=already=replaced=0
         for author in authors:
             uid=str(author.get('userId') or '').strip();name=str(author.get('username') or '').strip()
+            game=clean_game(author.get('game'))
             if uid and (not uid.isascii() or not uid.isdigit() or int(uid)<=0):raise ValueError('Member ids must be positive integers.')
             if not uid and not name:raise ValueError('Each author needs a member id or a username.')
             if len(name)>200:raise ValueError('Username too long.')
-            if any(r.get('status')=='included' and same_author(r,uid,name) for r in rows):
+            if any(r.get('status')=='included' and same_author(r,uid,name,game) for r in rows):
                 already+=1;continue
-            kept=[r for r in rows if not (r.get('status')=='blocked' and same_author(r,uid,name))]
+            kept=[r for r in rows if not (r.get('status')=='blocked' and same_author(r,uid,name,game))]
             replaced+=len(rows)-len(kept);rows=kept
-            rows.append({'kind':'author','status':'included','queuedAt':stamp,'author':{'username':name,'userId':uid}})
+            rows.append({'kind':'author','status':'included','queuedAt':stamp,'author':{'username':name,'userId':uid,**game_field(game)}})
             queued+=1
         if queued or replaced:replace_rows(path,before,rows)
         return queued,already,replaced,len(rows)

@@ -49,7 +49,8 @@ merged under that queue's lock so an undelivered batch is never replaced, and
 is logged to the private record. It refuses unless the relay holds Unexcludes
 back from extensions too old to apply them (`author_include_protocol` 2).
 The extension applies it exactly like his Include click; an author who is not
-blocked is left untouched.
+blocked is left untouched. An Unexclude covers one game: Skyrim Special Edition,
+or the one named with `--game 7daystodie`.
 
 Library use (apply-verdicts.py): `queue([(status, id), ...])` applies the same
 guards to a mixed batch in one write.
@@ -356,13 +357,14 @@ def relay_health(timeout=5):
     return health if isinstance(health, dict) and health.get('ok') is True else None
 
 
-def include_authors(tokens, quote='', spool=None, record=None, health=relay_health):
+def include_authors(tokens, quote='', spool=None, record=None, health=relay_health, game=''):
     """Queue owner Unexcludes; returns an exit code. See the module docstring."""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import pathlib
     import author_queue
     try:
-        targets = author_queue.parse_include_targets(tokens)
+        field = author_queue.game_field(author_queue.clean_game(game))
+        targets = [{**t, **field} for t in author_queue.parse_include_targets(tokens)]
     except ValueError as error:
         print(error)
         return 2
@@ -377,6 +379,10 @@ def include_authors(tokens, quote='', spool=None, record=None, health=relay_heal
         # An older relay hands every row to any extension, and extension 0.16.x
         # acknowledges (and so drops) rows it cannot apply.
         print('the running relay predates owner Unexcludes - restart it with relay-ensure.ps1 -Restart; nothing queued')
+        return 2
+    refusal = author_queue.other_games_refusal(targets, status)
+    if refusal:
+        print(refusal)
         return 2
     record = record or INCLUDE_RECORD
     if not os.path.isdir(os.path.dirname(record)):
@@ -416,10 +422,17 @@ def main():
                 print('--quote needs the owner\'s words')
                 return 2
             quote = argv[k + 1]; del argv[k:k + 2]
-        return include_authors(argv, quote=quote)
+        game = ''
+        if '--game' in argv:
+            k = argv.index('--game')
+            if k + 1 >= len(argv):
+                print('--game needs a Nexus game slug, such as 7daystodie')
+                return 2
+            game = argv[k + 1]; del argv[k:k + 2]
+        return include_authors(argv, quote=quote, game=game)
     if len(sys.argv) < 3 or sys.argv[1] not in VALID:
         print(f'usage: queue-decisions.py <{"|".join(sorted(VALID))}> <modId> ...')
-        print('       queue-decisions.py include-author <memberId-or-username> ... [--quote "his words"]')
+        print('       queue-decisions.py include-author <memberId-or-username> ... [--quote "his words"] [--game 7daystodie]')
         return 2
     argv = sys.argv[2:]
     keeps_pass = '--keeps-pass' in argv

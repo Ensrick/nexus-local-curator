@@ -1,6 +1,6 @@
 # Privacy
 
-Nexus Local Curator stores excluded authors, hidden/reviewed authors, mod decisions, settings, timestamps, source URLs, and (when imported) a personal Nexus API key in Firefox's `browser.storage.local` area.
+Nexus Local Curator stores excluded authors, hidden/reviewed authors, mod decisions, settings, the last game listing you browsed, timestamps, source URLs, and (when imported) a personal Nexus API key in Firefox's `browser.storage.local` area.
 
 - No analytics or telemetry.
 - No access to browser history, cookies, credentials, or unrelated websites.

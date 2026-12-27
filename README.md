@@ -36,6 +36,7 @@ Normal Nexus-page filtering does not require an API key. The review stream uses 
 - Automatic Nexus-tab recovery after an extension update, with a short background-message retry before reloading an orphaned tab.
 - A read-only **Local status** column on the Nexus Tracking Centre showing **Blocked** or **Good** for each mod author.
 - **Export mods** writes the current visible listing to `exports/latest-page.json`, overwriting it on every click for any assistant to read. It does not prompt an AI.
+- On an author's profile, which mixes all their games, **Exclude** applies to the game you were browsing, and the button names it (**Exclude in 7 Days to Die**). If the author has nothing for that game, or you have not browsed one, it applies to the card's own game. Every page that mixes games names the game on the button.
 - Author profile catalogues remain visible for excluded authors, while individually kept and skipped mods obey their respective Show controls.
 - Normal grid reflow with no empty card-sized gaps.
 - Separate counts for excluded authors, skipped mods, and kept mods.

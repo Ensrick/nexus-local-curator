@@ -258,7 +258,11 @@ body.nlc-curated-active [data-e2eid="result-count"] {
 }
 
 .nlc-controls .nlc-block-author {
+  overflow: hidden;
+  max-width: 100%;
   margin-left: auto;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 #nlc-page-status {

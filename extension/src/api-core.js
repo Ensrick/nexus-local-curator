@@ -102,12 +102,13 @@
     });
   }
 
-  // One request that counts the mods each listed author has in one game.
-  function buildAuthorCountsRequest(gameDomainName, authors) {
+  // One request for the mod ids of several authors in one game. Each page is
+  // { author, offset } and answers with up to API_BATCH_SIZE ids and the total.
+  function buildAuthorModsRequest(gameDomainName, pages) {
     const game = String(gameDomainName || DEFAULT_GAME).trim().toLocaleLowerCase();
-    const list = Array.isArray(authors) ? authors : [];
-    const variables = {};
-    list.forEach((author, index) => {
+    const list = Array.isArray(pages) ? pages : [];
+    const variables = { sort: [SORTS.newest] };
+    list.forEach(({ author }, index) => {
       const userId = String(author && author.userId || "").trim();
       variables[`author${index}`] = {
         op: "AND",
@@ -115,11 +116,12 @@
         ...(userId ? { uploaderId: equals([userId]) } : { uploader: equals([author && author.username]) })
       };
     });
-    const parameters = list.map((_author, index) => `$author${index}: ModsFilter`).join(", ");
-    const fields = list.map((_author, index) =>
-      `  count${index}: mods(viewUploaderHidden: false, viewUserBlockedContent: true, filter: $author${index}, count: 1) { totalCount }`
+    const parameters = list.map((_page, index) => `$author${index}: ModsFilter`).join(", ");
+    const fields = list.map(({ offset }, index) =>
+      `  page${index}: mods(viewUploaderHidden: false, viewUserBlockedContent: true, filter: $author${index}, sort: $sort, ` +
+      `offset: ${Number.parseInt(offset, 10) || 0}, count: ${API_BATCH_SIZE}) { totalCount nodes { modId } }`
     ).join("\n");
-    return { query: `query authorModCounts(${parameters}) {\n${fields}\n}`, variables };
+    return { query: `query authorMods($sort: [ModsSort!], ${parameters}) {\n${fields}\n}`, variables };
   }
 
   function normaliseApiMod(value, fallbackGame) {
@@ -157,7 +159,7 @@
     API_BATCH_SIZE,
     SORTS,
     authorExclusions,
-    buildAuthorCountsRequest,
+    buildAuthorModsRequest,
     buildModsVariables,
     buildStreamVariables,
     excludedModIds,

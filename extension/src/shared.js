@@ -130,9 +130,9 @@
     return author.game ? author : null;
   }
 
-  // How many mods each author on the page has in a game. Unknown authors are
-  // looked up a few at a time and the answers last as long as the page.
-  // `send(game, authors)` resolves to { ok, counts, retryAfterMs }.
+  // The mods each author on the page has in a game, as { total, modIds }.
+  // Unknown authors are looked up a few at a time and the answers last as long
+  // as the page. `send(game, authors)` resolves to { ok, counts, retryAfterMs }.
   function createAuthorModCounts(send, onUpdate) {
     const counts = new Map();
     const waiting = new Map();
@@ -161,7 +161,7 @@
           }
           for (const [key] of batch) {
             waiting.delete(key);
-            counts.set(key, Number(response.counts && response.counts[key]) || 0);
+            counts.set(key, response.counts && response.counts[key] || null);
           }
           onUpdate();
         }
@@ -171,7 +171,7 @@
     }
 
     return {
-      // The known count, or undefined while it is being looked up.
+      // Undefined while it is being looked up, null when Nexus did not say.
       get(author, gameValue) {
         const game = normaliseGame(gameValue);
         const item = { username: cleanUsername(author && author.username), userId: String(author && author.userId || "").trim() };
@@ -187,10 +187,27 @@
     };
   }
 
-  // Show "(12)" in `parent`, or nothing while the number is unknown.
-  function showAuthorModCount(parent, count, game) {
+  // Skipped mod ids by game. A decision that names its game outranks an old one
+  // that does not.
+  function createSkippedModIndex(state) {
+    const index = new Map();
+    const decisions = Array.isArray(state && state.modDecisions) ? state.modDecisions : [];
+    for (const named of [false, true]) {
+      for (const decision of decisions) {
+        if (!decision || (decision.game !== "unknown") !== named) continue;
+        const game = decisionGame(decision);
+        if (!index.has(game)) index.set(game, new Set());
+        index.get(game)[decision.status === "skip" ? "add" : "delete"](String(decision.modId));
+      }
+    }
+    return index;
+  }
+
+  // Show "(4/6)" in `parent`: the author's mods that are not skipped, out of all
+  // they have for this game. Shows nothing while the numbers are unknown.
+  function showAuthorModCount(parent, mods, game, skippedMods) {
     let badge = parent.querySelector(`:scope > .${AUTHOR_COUNT_CLASS}`);
-    if (!count) {
+    if (!mods || !mods.total) {
       if (badge) badge.remove();
       return;
     }
@@ -200,9 +217,13 @@
       badge.dataset.nlcOwned = "true";
       parent.appendChild(badge);
     }
-    const text = `(${count.toLocaleString()})`;
+    const total = mods.total.toLocaleString();
+    const skippedIds = skippedMods.get(normaliseGame(game)) || new Set();
+    const skipped = mods.modIds.filter(modId => skippedIds.has(String(modId))).length;
+    const unskipped = Math.max(0, mods.total - skipped).toLocaleString();
+    const text = `(${unskipped}/${total})`;
     if (badge.textContent !== text) badge.textContent = text;
-    badge.title = `${count.toLocaleString()} ${count === 1 ? "mod" : "mods"} for ${gameName(game)}`;
+    badge.title = `${unskipped} not skipped, out of ${total} ${mods.total === 1 ? "mod" : "mods"} for ${gameName(game)}`;
   }
 
   function modDecisionStorageKey(mod) {
@@ -667,6 +688,7 @@
     createAuthorModCounts,
     createGameAuthorIndexes,
     createKeptAuthorIndexes,
+    createSkippedModIndex,
     csvToState,
     decisionFor,
     decisionAuthor,

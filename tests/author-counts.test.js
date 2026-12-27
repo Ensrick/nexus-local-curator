@@ -1,5 +1,6 @@
 "use strict";
-// The "(12)" beside an author's name. Every author is fictional.
+// The "(4/6)" beside an author's name: mods not skipped, out of all they have
+// in that game. Every author is fictional.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -17,18 +18,24 @@ const SDTD = "7daystodie";
 const alice = { username: "Alice", userId: "10" };
 const bob = { username: "Bob", userId: "20" };
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
-// Same author, different number in each game.
-const total = (game, author) => ({ [`${SDTD} Alice`]: 1234, [`${SDTD} Bob`]: 1, [`${SSE} Alice`]: 7 })[`${game} ${author.username}`] || 0;
+// Same author, different mods in each game.
+const range = (first, count) => Array.from({ length: count }, (_, index) => first + index);
+const catalogue = { [`${SDTD} Alice`]: range(1, 1234), [`${SDTD} Bob`]: [2000], [`${SSE} Alice`]: range(1, 7) };
 const answer = ({ gameDomainName, authors }) => ({
   ok: true,
-  counts: Object.fromEntries(authors.map(author => [Core.authorEntryKey({ ...author, game: gameDomainName }), total(gameDomainName, author)]))
+  counts: Object.fromEntries(authors.map(author => {
+    const modIds = catalogue[`${gameDomainName} ${author.username}`] || [];
+    return [Core.authorEntryKey({ ...author, game: gameDomainName }), { total: modIds.length, modIds }];
+  }))
 });
+const big = (1234).toLocaleString();
 
-test("one request counts every author in one game, by id or else by name", () => {
-  const { query, variables } = ApiCore.buildAuthorCountsRequest(SDTD, [alice, { username: "Name Only", userId: "" }]);
-  assert.match(query, /count0: mods\([^)]*filter: \$author0, count: 1\) \{ totalCount \}/);
-  assert.match(query, /count1: mods/);
+test("one request lists several authors' mods in one game, by id or else by name", () => {
+  const { query, variables } = ApiCore.buildAuthorModsRequest(SDTD, [{ author: alice, offset: 0 }, { author: { username: "Name Only", userId: "" }, offset: 80 }]);
+  assert.match(query, /page0: mods\([^)]*filter: \$author0, sort: \$sort, offset: 0, count: 80\) \{ totalCount nodes \{ modId \} \}/);
+  assert.match(query, /page1: mods\([^)]*offset: 80,/);
   assert.deepEqual(variables, {
+    sort: [{ createdAt: { direction: "DESC" } }],
     author0: { op: "AND", gameDomainName: [{ value: SDTD, op: "EQUALS" }], uploaderId: [{ value: "10", op: "EQUALS" }] },
     author1: { op: "AND", gameDomainName: [{ value: SDTD, op: "EQUALS" }], uploader: [{ value: "Name Only", op: "EQUALS" }] }
   });
@@ -38,7 +45,7 @@ test("lookups are grouped by game, twenty at a time, and never repeated", async 
   const calls = [];
   const counts = Core.createAuthorModCounts(async (game, authors) => {
     calls.push([game, authors.length]);
-    return { ok: true, counts: Object.fromEntries(authors.map(author => [Core.authorEntryKey({ ...author, game }), 3])) };
+    return { ok: true, counts: Object.fromEntries(authors.map(author => [Core.authorEntryKey({ ...author, game }), { total: 3, modIds: [] }])) };
   }, () => {});
   const people = Array.from({ length: 45 }, (_, index) => ({ username: `A${index}`, userId: String(index + 1) }));
   for (const person of [...people, ...people]) counts.get(person, SDTD);
@@ -47,7 +54,7 @@ test("lookups are grouped by game, twenty at a time, and never repeated", async 
   assert.equal(counts.get(alice, "../x"), undefined);
   await wait(20);
   assert.deepEqual(calls, [[SDTD, 20], [SDTD, 20], [SDTD, 5], [SSE, 1]]);
-  assert.equal(counts.get(people[44], SDTD), 3);
+  assert.equal(counts.get(people[44], SDTD).total, 3);
   await wait(10);
   assert.equal(calls.length, 4);
 });
@@ -98,23 +105,62 @@ async function page(t, url, body, stored, onMessage = message => answer(message.
 }
 const lists = extra => ({ schemaVersion: 7, blockedAuthors: [], gameBlockedAuthors: [], reviewedAuthors: [], modDecisions: [], settings: { showPageStatus: true }, ...extra });
 
-test("cards show each author's count for the browsed game beside the name", async t => {
+test("skipped mods are found by id and game, whatever the skip remembers about its author", () => {
+  const index = Core.createSkippedModIndex(Core.normaliseState({ modDecisions: [
+    { game: SSE, modId: "1", status: "skip" },
+    { game: SSE, modId: "2", status: "keep" },
+    { game: SDTD, modId: "3", status: "skip" },
+    { game: "unknown", modId: "4", status: "skip" },
+    { game: "unknown", modId: "2", status: "skip" }
+  ] }));
+  assert.deepEqual(Array.from(index.get(SSE)).sort(), ["1", "4"], "a later Keep for the named game outranks an old skip");
+  assert.deepEqual(Array.from(index.get(SDTD)), ["3"]);
+});
+
+test("kept and undecided mods count as not skipped, and the numbers follow each click", async t => {
+  const stored = lists({ modDecisions: [
+    { game: SSE, modId: "3", status: "skip" }, { game: SSE, modId: "4", status: "skip", author: "Alice", authorUserId: "10" },
+    { game: SSE, modId: "5", status: "keep", author: "Alice", authorUserId: "10" },
+    { game: SSE, modId: "999", status: "skip", author: "Alice", authorUserId: "10" },
+    { game: SDTD, modId: "6", status: "skip" }
+  ] });
+  const view = await page(t, `https://www.nexusmods.com/games/${SSE}/mods`, tile(SSE, 1, alice) + tile(SSE, 2, alice), stored);
+  assert.deepEqual(view.badges(), ["(5/7)", "(5/7)"], "a removed mod and another game's skip do not count");
+  assert.equal(view.document.querySelector(".nlc-author-count").title, "5 not skipped, out of 7 mods for Skyrim Special Edition");
+  const press = async (card, action) => {
+    view.document.querySelectorAll('[data-e2eid="mod-tile"]')[card].querySelector(`[data-nlc-action="${action}"]`).click();
+    await wait(330);
+  };
+  await press(0, "skip");
+  assert.equal(view.badges()[1], "(4/7)");
+  view.document.querySelector('[data-nlc-action="toggle-skipped"]').click();
+  await wait(60);
+  await press(0, "unskip");
+  assert.deepEqual(view.badges(), ["(5/7)", "(5/7)"]);
+  view.document.querySelector('[data-nlc-action="toggle-kept"]').click();
+  await wait(60);
+  await press(1, "keep");
+  assert.deepEqual(view.badges(), ["(5/7)", "(5/7)"], "Keep does not change the number");
+  assert.equal(view.asked.length, 1, "clicks need no new lookup");
+});
+
+test("cards show each author's numbers for the browsed game beside the name", async t => {
   const stored = lists();
   const view = await page(t, `https://www.nexusmods.com/games/${SDTD}/mods`,
     tile(SDTD, 1, alice) + tile(SDTD, 2, bob) + tile(SDTD, 3, alice) + tile(SDTD, 4, { username: "Carol", userId: "30" }), stored);
-  assert.deepEqual(view.badges(), [`(${(1234).toLocaleString()})`, "(1)", `(${(1234).toLocaleString()})`, ""], "an unknown number shows nothing");
+  assert.deepEqual(view.badges(), [`(${big}/${big})`, "(1/1)", `(${big}/${big})`, ""], "an unknown number shows nothing");
   assert.equal(view.asked.length, 1);
   assert.equal(view.asked[0].gameDomainName, SDTD);
   assert.deepEqual(view.asked[0].authors.map(author => author.userId), ["10", "20", "30"]);
   const badge = view.document.querySelector(".nlc-author-count");
   assert.equal(badge.previousElementSibling.textContent, "Alice");
   assert.match(badge.title, /mods for 7 Days to Die$/);
-  assert.equal(view.document.querySelectorAll(".nlc-author-count")[1].title, "1 mod for 7 Days to Die");
+  assert.equal(view.document.querySelectorAll(".nlc-author-count")[1].title, "1 not skipped, out of 1 mod for 7 Days to Die");
 });
 
 test("a profile page counts each card in its own game", async t => {
   const view = await page(t, "https://www.nexusmods.com/profile/Alice/mods", tile(SSE, 1, alice) + tile(SDTD, 2, alice), lists());
-  assert.deepEqual(view.badges(), ["(7)", `(${(1234).toLocaleString()})`]);
+  assert.deepEqual(view.badges(), ["(7/7)", `(${big}/${big})`]);
 });
 
 test("hidden cards are not looked up, and the number never becomes part of the name", async t => {
@@ -124,7 +170,7 @@ test("hidden cards are not looked up, and the number never becomes part of the n
     tile(SDTD, 1, alice, "https://www.nexusmods.com/users/10") + tile(SDTD, 2, bob), stored);
   assert.deepEqual(view.asked.flatMap(request => request.authors.map(author => author.username)), ["Alice"]);
   const card = view.document.querySelector('[data-e2eid="mod-tile"]');
-  assert.equal(card.querySelector('[data-e2eid="user-link"]').textContent, `Alice(${(1234).toLocaleString()})`);
+  assert.equal(card.querySelector('[data-e2eid="user-link"]').textContent, `Alice(${big}/${big})`);
   assert.equal(Core.readModTile(card).author.username, "Alice");
   card.querySelector('[data-nlc-action="block-author"]').click();
   await wait(140);
@@ -136,7 +182,7 @@ test("review stream cards show the count after the name", async t => {
     lists({ nexusApiKey: "test-key", gameBlockedAuthors: [{ ...bob, game: SDTD }] }));
   await wait(900);
   const line = view.document.querySelector("[data-nlc-api-tile] .nlc-api-author");
-  assert.deepEqual(Array.from(line.children, item => item.textContent), ["by", "Alice", `(${(1234).toLocaleString()})`]);
+  assert.deepEqual(Array.from(line.children, item => item.textContent), ["by", "Alice", `(${big}/${big})`]);
   assert.equal(view.asked.length, 1, "the same author is not looked up again");
 });
 
@@ -166,7 +212,8 @@ function background({ session = {}, respond } = {}) {
         requests.push({ url, request, body });
         return respond ? respond(body) : {
           ok: true, status: 200,
-          json: async () => ({ data: Object.fromEntries(Object.keys(body.variables).map((_, index) => [`count${index}`, { totalCount: index + 5 }])) })
+          json: async () => ({ data: Object.fromEntries(Object.keys(body.variables).filter(name => name !== "sort")
+            .map((_, index) => [`page${index}`, { totalCount: index + 1, nodes: range(100, index + 1).map(modId => ({ modId })) }])) })
         };
       }
     };
@@ -181,7 +228,7 @@ function background({ session = {}, respond } = {}) {
 
 test("the count request sends no API key or cookies and is remembered", async () => {
   const h = background();
-  const expected = { ok: true, counts: { [`${SDTD}|id:10`]: 5, [`${SDTD}|id:20`]: 6 } };
+  const expected = { ok: true, counts: { [`${SDTD}|id:10`]: { total: 1, modIds: [100] }, [`${SDTD}|id:20`]: { total: 2, modIds: [100, 101] } } };
   assert.deepEqual(await h.ask(SDTD, [alice, bob]), expected);
   const { request, url } = h.requests[0];
   assert.equal(url, "https://api.nexusmods.com/v2/graphql");
@@ -195,10 +242,24 @@ test("the count request sends no API key or cookies and is remembered", async ()
   assert.equal(h.requests.length, 1, "still remembered after the background page unloads");
   await h.ask(SSE, [alice]);
   assert.equal(h.requests.length, 2, "another game is another number");
-  for (const entry of h.session.authorModCounts) entry[1].at -= 7 * 60 * 60 * 1000;
+  for (const entry of h.session.authorMods) entry[1].at -= 7 * 60 * 60 * 1000;
   h.restart();
   await h.ask(SDTD, [alice]);
   assert.equal(h.requests.length, 3, "old numbers are looked up again");
+});
+
+test("authors with more than one page are read to the end, and only them", async () => {
+  const sizes = { 10: 170, 20: 80, 30: 81 };
+  const h = background({ respond: body => {
+    const offsets = Array.from(body.query.matchAll(/offset: (\d+)/g), match => Number(match[1]));
+    return { ok: true, status: 200, json: async () => ({ data: Object.fromEntries(offsets.map((offset, index) => {
+      const total = sizes[body.variables[`author${index}`].uploaderId[0].value];
+      return [`page${index}`, { totalCount: total, nodes: range(offset, Math.min(80, total - offset)).map(modId => ({ modId })) }];
+    })) }) };
+  } });
+  const { counts } = await h.ask(SSE, [alice, bob, { username: "Carol", userId: "30" }]);
+  assert.deepEqual(Object.values(counts).map(item => [item.total, item.modIds.length]), [[170, 170], [80, 80], [81, 81]]);
+  assert.deepEqual(h.requests.map(({ body }) => Object.keys(body.variables).length - 1), [3, 3], "three first pages, then three more");
 });
 
 test("bad input is dropped and a refusal pauses further requests", async () => {
@@ -228,5 +289,5 @@ test("the curated catalogue shows the count after the byline name", async t => {
   };
   for (const file of ["shared.js", "api-core.js", "catalog.js"]) dom.window.eval(source[file]);
   await wait(40);
-  assert.equal(dom.window.document.querySelector(".byline").textContent, "by Alice(7)");
+  assert.equal(dom.window.document.querySelector(".byline").textContent, "by Alice(7/7)");
 });

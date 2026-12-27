@@ -22,7 +22,8 @@
       indexedState = state;
       authorIndexes = {
         blocked: Core.createGameAuthorIndexes(Core.allBlockedAuthors(state)),
-        kept: Core.createKeptAuthorIndexes(state)
+        kept: Core.createKeptAuthorIndexes(state),
+        skippedMods: Core.createSkippedModIndex(state)
       };
     }
     return authorIndexes;
@@ -39,7 +40,7 @@
   );
 
   function showAuthorCount(byline, mod) {
-    Core.showAuthorModCount(byline, authorModCounts.get(mod.author, mod.game), mod.game);
+    Core.showAuthorModCount(byline, authorModCounts.get(mod.author, mod.game), mod.game, indexes().skippedMods);
   }
 
   function runtimeDisconnected(error) {

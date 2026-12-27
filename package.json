@@ -1,6 +1,6 @@
 {
   "name": "nexus-local-curator",
-  "version": "0.19.1",
+  "version": "0.20.0",
   "private": true,
   "description": "A Firefox-first excluded-author filter and Keep/Skip catalogue for Nexus Mods.",
   "engines": {

@@ -220,7 +220,7 @@ test("Exclude on a profile means the game being browsed, whichever card is click
 
 test("a profile falls back to the card's game when the author has nothing in the browsed game", async t => {
   const stored = { schemaVersion: 7, browsedGame: SDTD, blockedAuthors: [], gameBlockedAuthors: [], reviewedAuthors: [], modDecisions: [], settings: {} };
-  const counts = ({ request }) => ({ ok: true, counts: Object.fromEntries(request.authors.map(author => [`${request.gameDomainName}|id:${author.userId}`, request.gameDomainName === SDTD ? 0 : 2])) });
+  const counts = ({ request }) => ({ ok: true, counts: Object.fromEntries(request.authors.map(author => [`${request.gameDomainName}|id:${author.userId}`, { total: request.gameDomainName === SDTD ? 0 : 2, modIds: [] }])) });
   const view = await page(t, "https://www.nexusmods.com/profile/Alice/mods", tile("fallout4", 5, alice), stored, counts);
   assert.equal(view.tiles[0].querySelector(".nlc-block-author").textContent, "Exclude in Fallout 4");
   view.tiles[0].querySelector('[data-nlc-action="block-author"]').click();

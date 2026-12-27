@@ -444,87 +444,115 @@ async function fetchCategoryCounts(request) {
   return { ok: true, categoryCounts };
 }
 
-// The mod count beside each author's name. Needs no API key, so none is sent.
-// Answers are kept in memory-only session storage because this page unloads
-// between events.
-const AUTHOR_COUNT_CACHE_KEY = "authorModCounts";
-const AUTHOR_COUNT_TTL_MS = 6 * 60 * 60 * 1000;
-const AUTHOR_COUNT_CACHE_LIMIT = 5000;
-const AUTHOR_COUNT_MAX_AUTHORS = 40;
-let authorCountCache = null;
-let authorCountBackoffUntil = 0;
-let authorCountTail = Promise.resolve();
+// The mods of each author on the page, for the numbers beside their name. The
+// skipped ones are counted in the page, so no saved list is ever sent. Needs no
+// API key, so none is sent either. Answers are kept in memory-only session
+// storage because this page unloads between events.
+const AUTHOR_MODS_CACHE_KEY = "authorMods";
+const AUTHOR_MODS_TTL_MS = 6 * 60 * 60 * 1000;
+const AUTHOR_MODS_CACHE_LIMIT = 1500;
+const AUTHOR_MODS_MAX_AUTHORS = 40;
+const AUTHOR_MODS_PAGES_PER_REQUEST = 20;
+const AUTHOR_MODS_MAX_PAGES = 50;
+let authorModsCache = null;
+let authorModsBackoffUntil = 0;
+let authorModsTail = Promise.resolve();
 
-async function readAuthorCountCache() {
-  if (authorCountCache) return authorCountCache;
+async function readAuthorModsCache() {
+  if (authorModsCache) return authorModsCache;
   let saved = null;
   try {
-    saved = (await browser.storage.session.get(AUTHOR_COUNT_CACHE_KEY))[AUTHOR_COUNT_CACHE_KEY];
+    saved = (await browser.storage.session.get(AUTHOR_MODS_CACHE_KEY))[AUTHOR_MODS_CACHE_KEY];
   } catch (_error) {
-    // Without session storage the counts are simply looked up again.
+    // Without session storage the authors are simply looked up again.
   }
-  authorCountCache = new Map(Array.isArray(saved) ? saved : []);
-  return authorCountCache;
+  authorModsCache = new Map(Array.isArray(saved) ? saved : []);
+  return authorModsCache;
 }
 
-async function saveAuthorCountCache() {
-  const oldest = Date.now() - AUTHOR_COUNT_TTL_MS;
-  authorCountCache = new Map(Array.from(authorCountCache)
+async function saveAuthorModsCache() {
+  const oldest = Date.now() - AUTHOR_MODS_TTL_MS;
+  authorModsCache = new Map(Array.from(authorModsCache)
     .filter(([, entry]) => entry.at > oldest)
-    .slice(-AUTHOR_COUNT_CACHE_LIMIT));
+    .slice(-AUTHOR_MODS_CACHE_LIMIT));
   try {
-    await browser.storage.session.set({ [AUTHOR_COUNT_CACHE_KEY]: Array.from(authorCountCache) });
+    await browser.storage.session.set({ [AUTHOR_MODS_CACHE_KEY]: Array.from(authorModsCache) });
   } catch (_error) {
     // The in-memory copy still serves this wake-up.
   }
 }
 
-async function lookUpAuthorCounts(game, authors) {
-  const cache = await readAuthorCountCache();
+async function requestAuthorModPages(game, pages) {
+  const refused = (retryAfterMs, message) => Object.assign(new Error(message), { retryAfterMs });
+  const headers = apiHeaders("");
+  delete headers.apikey;
+  const response = await timedFetch(GRAPHQL_URL, {
+    method: "POST",
+    credentials: "omit",
+    headers,
+    body: JSON.stringify(ApiCore.buildAuthorModsRequest(game, pages))
+  }, 30000);
+  if (!response.ok) {
+    const limited = response.status === 429 || response.status === 403;
+    throw refused(limited ? 10 * 60000 : 60000, `Nexus author request failed (${response.status}).`);
+  }
+  const payload = await response.json();
+  if (payload.errors && payload.errors.length) throw refused(10 * 60000, payload.errors[0].message || "Nexus returned a GraphQL error.");
+  return pages.map((page, index) => {
+    const answer = payload.data && payload.data[`page${index}`];
+    const total = Number(answer && answer.totalCount);
+    if (!answer || !Number.isSafeInteger(total) || total < 0) return null;
+    const modIds = (Array.isArray(answer.nodes) ? answer.nodes : [])
+      .map(node => Number(node && node.modId))
+      .filter(Number.isSafeInteger);
+    return { key: page.key, total, modIds };
+  }).filter(Boolean);
+}
+
+async function lookUpAuthorMods(game, authors) {
+  const cache = await readAuthorModsCache();
   const counts = {};
   const missing = new Map();
   for (const author of authors) {
     const key = Core.authorEntryKey({ ...author, game });
     const entry = cache.get(key);
-    if (entry && Date.now() - entry.at < AUTHOR_COUNT_TTL_MS) counts[key] = entry.count;
+    if (entry && Date.now() - entry.at < AUTHOR_MODS_TTL_MS) counts[key] = { total: entry.total, modIds: entry.modIds };
     else missing.set(key, author);
   }
   if (!missing.size) return { ok: true, counts };
-  const waitMs = authorCountBackoffUntil - Date.now();
-  if (waitMs > 0) return { ok: false, retryAfterMs: waitMs, error: "Nexus author counts are paused." };
+  const waitMs = authorModsBackoffUntil - Date.now();
+  if (waitMs > 0) return { ok: false, retryAfterMs: waitMs, error: "Nexus author lookups are paused." };
 
-  const failed = (retryAfterMs, error) => {
-    authorCountBackoffUntil = Date.now() + retryAfterMs;
-    return { ok: false, retryAfterMs, error };
-  };
-  const headers = apiHeaders("");
-  delete headers.apikey;
-  let data;
+  const found = new Map();
   try {
-    const response = await timedFetch(GRAPHQL_URL, {
-      method: "POST",
-      credentials: "omit",
-      headers,
-      body: JSON.stringify(ApiCore.buildAuthorCountsRequest(game, Array.from(missing.values())))
-    });
-    if (!response.ok) {
-      const refused = response.status === 429 || response.status === 403;
-      return failed(refused ? 10 * 60000 : 60000, `Nexus author-count request failed (${response.status}).`);
+    // The first page of everyone tells who has more than one page.
+    let pages = Array.from(missing, ([key, author]) => ({ key, author, offset: 0 }));
+    while (pages.length) {
+      const batch = pages.splice(0, AUTHOR_MODS_PAGES_PER_REQUEST);
+      for (const answer of await requestAuthorModPages(game, batch)) {
+        if (found.has(answer.key)) {
+          for (const modId of answer.modIds) found.get(answer.key).modIds.add(modId);
+          continue;
+        }
+        found.set(answer.key, { total: answer.total, modIds: new Set(answer.modIds) });
+        const pageCount = Math.min(AUTHOR_MODS_MAX_PAGES, Math.ceil(answer.total / ApiCore.API_BATCH_SIZE));
+        for (let page = 1; page < pageCount; page += 1) {
+          pages.push({ key: answer.key, author: missing.get(answer.key), offset: page * ApiCore.API_BATCH_SIZE });
+        }
+      }
     }
-    const payload = await response.json();
-    if (payload.errors && payload.errors.length) return failed(10 * 60000, payload.errors[0].message || "Nexus returned a GraphQL error.");
-    data = payload.data || {};
   } catch (error) {
-    return failed(60000, error.message || "Network error.");
+    const retryAfterMs = Number(error && error.retryAfterMs) || 60000;
+    authorModsBackoffUntil = Date.now() + retryAfterMs;
+    return { ok: false, retryAfterMs, error: error && error.message || "Network error." };
   }
-  Array.from(missing.keys()).forEach((key, index) => {
-    const total = Number(data[`count${index}`] && data[`count${index}`].totalCount);
-    if (!Number.isSafeInteger(total) || total < 0) return;
-    counts[key] = total;
+  for (const [key, { total, modIds }] of found) {
+    const entry = { total, modIds: Array.from(modIds) };
+    counts[key] = entry;
     cache.delete(key);
-    cache.set(key, { count: total, at: Date.now() });
-  });
-  await saveAuthorCountCache();
+    cache.set(key, { ...entry, at: Date.now() });
+  }
+  await saveAuthorModsCache();
   return { ok: true, counts };
 }
 
@@ -533,11 +561,11 @@ function fetchAuthorModCounts(request) {
   const authors = (Array.isArray(request && request.authors) ? request.authors : [])
     .map(author => ({ username: String(author && author.username || "").trim(), userId: String(author && author.userId || "").trim() }))
     .filter(author => author.userId ? /^\d{1,12}$/.test(author.userId) : author.username && author.username.length <= 100)
-    .slice(0, AUTHOR_COUNT_MAX_AUTHORS);
+    .slice(0, AUTHOR_MODS_MAX_AUTHORS);
   if (!Core.isGameSlug(game)) return Promise.resolve({ ok: false, error: "Unknown game." });
   // One request at a time, whichever tab asks.
-  const result = authorCountTail.then(() => lookUpAuthorCounts(game, authors));
-  authorCountTail = result.catch(() => {});
+  const result = authorModsTail.then(() => lookUpAuthorMods(game, authors));
+  authorModsTail = result.catch(() => {});
   return result;
 }
 

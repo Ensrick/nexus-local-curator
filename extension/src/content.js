@@ -8,6 +8,7 @@
   // Exclusions and Keep protection apply only in their own game: game -> index.
   let blockedAuthorIndexes = new Map();
   let keptAuthorIndexes = new Map();
+  let skippedMods = new Map();
   let scheduled = null;
   let applying = false;
   let showKept = false;
@@ -109,8 +110,9 @@
     }
   );
 
-  // The number of mods this card's author has in this card's game. Nexus's own
-  // author link fills the whole row, so there the number goes inside it.
+  // How many of the author's mods for this card's game are not skipped, out of
+  // all of them. Nexus's own author link fills the whole row, so there the
+  // numbers go inside it.
   function showAuthorCount(tile, mod) {
     if (!mod || tile.classList.contains("nlc-native-suppressed")) return;
     const link = tile.querySelector('a[data-e2eid="user-link"], a[href*="/profile/"]');
@@ -118,13 +120,15 @@
     Core.showAuthorModCount(
       tile.hasAttribute("data-nlc-api-tile") ? link.parentElement : link,
       authorModCounts.get(mod.author, mod.game),
-      mod.game
+      mod.game,
+      skippedMods
     );
   }
 
   function rebuildAuthorIndexes() {
     blockedAuthorIndexes = Core.createGameAuthorIndexes(Core.allBlockedAuthors(state));
     keptAuthorIndexes = Core.createKeptAuthorIndexes(state);
+    skippedMods = Core.createSkippedModIndex(state);
   }
 
   function isAuthorBlocked(author, game) {
@@ -276,7 +280,8 @@
   // being browsed, unless the author has no mods for that game.
   function excludeGame(mod) {
     if (!browsedGame || !isAuthorCataloguePage()) return mod.game;
-    return authorModCounts.get(mod.author, browsedGame) === 0 ? mod.game : browsedGame;
+    const mods = authorModCounts.get(mod.author, browsedGame);
+    return mods && mods.total === 0 ? mod.game : browsedGame;
   }
 
   function ensureControls(tile, mod, decision) {

@@ -120,14 +120,22 @@ body.nlc-curated-active [data-e2eid="result-count"] {
   font: 600 0.75rem/1.3 system-ui, sans-serif;
 }
 
-.nlc-api-author a {
-  color: #ef9e3b;
+.nlc-api-author {
+  display: flex;
+  gap: 0.35em;
+  white-space: nowrap;
 }
 
-.nlc-api-author {
+.nlc-api-author a {
   overflow: hidden;
+  color: #ef9e3b;
   text-overflow: ellipsis;
-  white-space: nowrap;
+}
+
+.nlc-author-count {
+  flex: none;
+  color: #aaa;
+  font-variant-numeric: tabular-nums;
 }
 
 .nlc-api-body p {

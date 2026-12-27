@@ -92,6 +92,28 @@
     }
   }
 
+  const authorModCounts = Core.createAuthorModCounts(
+    (gameDomainName, authors) => sendRuntimeMessage({ type: "nexus-author-counts", request: { gameDomainName, authors } }),
+    () => {
+      for (const tile of document.querySelectorAll(TILE_SELECTOR)) {
+        if (!tile.classList.contains("nlc-hidden")) showAuthorCount(tile, Core.readModTile(tile));
+      }
+    }
+  );
+
+  // The number of mods this card's author has in this card's game. Nexus's own
+  // author link fills the whole row, so there the number goes inside it.
+  function showAuthorCount(tile, mod) {
+    if (!mod || tile.classList.contains("nlc-native-suppressed")) return;
+    const link = tile.querySelector('a[data-e2eid="user-link"], a[href*="/profile/"]');
+    if (!link) return;
+    Core.showAuthorModCount(
+      tile.hasAttribute("data-nlc-api-tile") ? link.parentElement : link,
+      authorModCounts.get(mod.author, mod.game),
+      mod.game
+    );
+  }
+
   function rebuildAuthorIndexes() {
     blockedAuthorIndexes = Core.createGameAuthorIndexes(Core.allBlockedAuthors(state));
     keptAuthorIndexes = Core.createKeptAuthorIndexes(state);
@@ -674,13 +696,14 @@
     title.textContent = mod.title;
     const authorLine = document.createElement("div");
     authorLine.className = "nlc-api-author";
-    authorLine.append("by ");
+    const by = document.createElement("span");
+    by.textContent = "by";
     const author = document.createElement("a");
     author.dataset.e2eid = "user-link";
     author.dataset.nlcUserId = mod.author.userId;
     author.href = mod.author.profileUrl || mod.sourceUrl;
     author.textContent = mod.author.username || "Unknown author";
-    authorLine.appendChild(author);
+    authorLine.append(by, author);
     const summary = document.createElement("p");
     summary.textContent = mod.summary || "No summary provided.";
     const metadata = document.createElement("div");
@@ -1315,7 +1338,10 @@
         ));
         const shouldHide = (!authorCatalogue && isAuthorBlocked(mod.author, mod.game) && !showBlocked) || decidedHidden;
         tile.classList.toggle("nlc-hidden", shouldHide);
-        if (!shouldHide) ensureControls(tile, mod, decision);
+        if (!shouldHide) {
+          ensureControls(tile, mod, decision);
+          showAuthorCount(tile, mod);
+        }
       }
       const tiles = document.body.classList.contains("nlc-curated-active")
         ? allTiles.filter(tile => tile.hasAttribute("data-nlc-api-tile"))

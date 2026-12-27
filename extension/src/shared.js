@@ -18,6 +18,8 @@
   };
   const AUTHOR_DECISION_PREFIX = "nlcAuthorDecision:";
   const GAME_AUTHOR_DECISION_PREFIX = "nlcGameAuthorDecision:";
+  const AUTHOR_COUNT_CLASS = "nlc-author-count";
+  const AUTHOR_COUNT_BATCH_SIZE = 20;
   const MOD_DECISION_PREFIX = "nlcModDecision:";
 
   function normaliseGame(value) {
@@ -128,6 +130,81 @@
     return author.game ? author : null;
   }
 
+  // How many mods each author on the page has in a game. Unknown authors are
+  // looked up a few at a time and the answers last as long as the page.
+  // `send(game, authors)` resolves to { ok, counts, retryAfterMs }.
+  function createAuthorModCounts(send, onUpdate) {
+    const counts = new Map();
+    const waiting = new Map();
+    let running = false;
+    let retryAt = 0;
+
+    async function drain() {
+      if (running) return;
+      running = true;
+      try {
+        // Let one pass over the cards finish asking before the first request.
+        await Promise.resolve();
+        while (waiting.size) {
+          const game = waiting.values().next().value.game;
+          const batch = Array.from(waiting).filter(([, item]) => item.game === game).slice(0, AUTHOR_COUNT_BATCH_SIZE);
+          let response = null;
+          try {
+            response = await send(game, batch.map(([, item]) => item.author));
+          } catch (_error) {
+            // A missing count is only a missing number; the card still works.
+          }
+          if (!response || !response.ok) {
+            waiting.clear();
+            retryAt = Date.now() + Math.max(60000, Number(response && response.retryAfterMs) || 0);
+            return;
+          }
+          for (const [key] of batch) {
+            waiting.delete(key);
+            counts.set(key, Number(response.counts && response.counts[key]) || 0);
+          }
+          onUpdate();
+        }
+      } finally {
+        running = false;
+      }
+    }
+
+    return {
+      // The known count, or undefined while it is being looked up.
+      get(author, gameValue) {
+        const game = normaliseGame(gameValue);
+        const item = { username: cleanUsername(author && author.username), userId: String(author && author.userId || "").trim() };
+        if (!isGameSlug(game) || (!item.username && !item.userId)) return undefined;
+        const key = authorEntryKey({ ...item, game });
+        if (counts.has(key)) return counts.get(key);
+        if (Date.now() >= retryAt && !waiting.has(key)) {
+          waiting.set(key, { game, author: item });
+          drain();
+        }
+        return undefined;
+      }
+    };
+  }
+
+  // Show "(12)" in `parent`, or nothing while the number is unknown.
+  function showAuthorModCount(parent, count, game) {
+    let badge = parent.querySelector(`:scope > .${AUTHOR_COUNT_CLASS}`);
+    if (!count) {
+      if (badge) badge.remove();
+      return;
+    }
+    if (!badge) {
+      badge = parent.ownerDocument.createElement("span");
+      badge.className = AUTHOR_COUNT_CLASS;
+      badge.dataset.nlcOwned = "true";
+      parent.appendChild(badge);
+    }
+    const text = `(${count.toLocaleString()})`;
+    if (badge.textContent !== text) badge.textContent = text;
+    badge.title = `${count.toLocaleString()} ${count === 1 ? "mod" : "mods"} for ${gameName(game)}`;
+  }
+
   function modDecisionStorageKey(mod) {
     return `${MOD_DECISION_PREFIX}${encodeURIComponent(modKey(mod))}`;
   }
@@ -162,6 +239,14 @@
     }
   }
 
+  // The mod count this extension adds beside the name is not part of the name.
+  function authorLinkText(link) {
+    return Array.from(link.childNodes)
+      .filter(node => !(node.classList && node.classList.contains(AUTHOR_COUNT_CLASS)))
+      .map(node => node.textContent)
+      .join("");
+  }
+
   function readModTile(tile) {
     if (!tile || typeof tile.querySelector !== "function") return null;
     const titleLink = tile.querySelector('a[data-e2eid="mod-tile-title"]') || tile.querySelector('a[href*="/mods/"]');
@@ -173,7 +258,7 @@
 
     const avatar = authorLink && authorLink.querySelector("img");
     const username = authorLink
-      ? usernameFromProfileUrl(authorLink.href || authorLink.getAttribute("href")) || cleanUsername(authorLink.textContent)
+      ? usernameFromProfileUrl(authorLink.href || authorLink.getAttribute("href")) || cleanUsername(authorLinkText(authorLink))
       : "";
 
     return {
@@ -579,6 +664,7 @@
     authorHasKeptMod,
     clearDecision,
     createAuthorIndex,
+    createAuthorModCounts,
     createGameAuthorIndexes,
     createKeptAuthorIndexes,
     csvToState,
@@ -592,6 +678,7 @@
     isAuthorDecisionKey,
     isDecisionKey,
     isGameSlug,
+    showAuthorModCount,
     journalAuthor,
     modKey,
     modDecisionStorageKey,

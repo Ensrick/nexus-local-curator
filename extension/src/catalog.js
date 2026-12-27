@@ -28,6 +28,20 @@
     return authorIndexes;
   }
 
+  const authorModCounts = Core.createAuthorModCounts(
+    (gameDomainName, authors) => sendRuntimeMessage({ type: "nexus-author-counts", request: { gameDomainName, authors } }),
+    () => {
+      for (const element of elements.grid.querySelectorAll(".mod-card")) {
+        const mod = mods.find(item => item.key === element.dataset.modKey);
+        if (mod) showAuthorCount(element.querySelector(".byline"), mod);
+      }
+    }
+  );
+
+  function showAuthorCount(byline, mod) {
+    Core.showAuthorModCount(byline, authorModCounts.get(mod.author, mod.game), mod.game);
+  }
+
   function runtimeDisconnected(error) {
     return /Could not establish connection|Receiving end does not exist|Extension context invalidated/i
       .test(String(error && error.message || error || ""));
@@ -136,6 +150,7 @@
     byline.append("by ");
     if (mod.author.profileUrl) byline.appendChild(link(mod.author.profileUrl, mod.author.username || "Unknown author"));
     else byline.append(mod.author.username || "Unknown author");
+    showAuthorCount(byline, mod);
     const summary = textElement("p", "summary-text", mod.summary || "No summary provided.");
     const metadata = textElement(
       "div",

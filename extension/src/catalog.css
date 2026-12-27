@@ -31,6 +31,7 @@ button:disabled { cursor: wait; opacity: 0.55; }
 .mod-body a { color: #ef9e3b; text-decoration: none; }
 .mod-body a:hover { text-decoration: underline; }
 .byline { margin: 0.45rem 0; font-size: 0.85rem; }
+.nlc-author-count { margin-left: 0.35em; color: #aaa; }
 .summary-text { overflow: hidden; margin: 0.45rem 0; color: #c8c8c8; font-size: 0.87rem; line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; }
 .metadata { margin-top: auto; color: #999; font-size: 0.78rem; }
 .card-actions { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.8rem; padding-top: 0.8rem; border-top: 1px solid #3b3b3b; }

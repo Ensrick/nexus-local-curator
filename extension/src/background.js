@@ -444,6 +444,103 @@ async function fetchCategoryCounts(request) {
   return { ok: true, categoryCounts };
 }
 
+// The mod count beside each author's name. Needs no API key, so none is sent.
+// Answers are kept in memory-only session storage because this page unloads
+// between events.
+const AUTHOR_COUNT_CACHE_KEY = "authorModCounts";
+const AUTHOR_COUNT_TTL_MS = 6 * 60 * 60 * 1000;
+const AUTHOR_COUNT_CACHE_LIMIT = 5000;
+const AUTHOR_COUNT_MAX_AUTHORS = 40;
+let authorCountCache = null;
+let authorCountBackoffUntil = 0;
+let authorCountTail = Promise.resolve();
+
+async function readAuthorCountCache() {
+  if (authorCountCache) return authorCountCache;
+  let saved = null;
+  try {
+    saved = (await browser.storage.session.get(AUTHOR_COUNT_CACHE_KEY))[AUTHOR_COUNT_CACHE_KEY];
+  } catch (_error) {
+    // Without session storage the counts are simply looked up again.
+  }
+  authorCountCache = new Map(Array.isArray(saved) ? saved : []);
+  return authorCountCache;
+}
+
+async function saveAuthorCountCache() {
+  const oldest = Date.now() - AUTHOR_COUNT_TTL_MS;
+  authorCountCache = new Map(Array.from(authorCountCache)
+    .filter(([, entry]) => entry.at > oldest)
+    .slice(-AUTHOR_COUNT_CACHE_LIMIT));
+  try {
+    await browser.storage.session.set({ [AUTHOR_COUNT_CACHE_KEY]: Array.from(authorCountCache) });
+  } catch (_error) {
+    // The in-memory copy still serves this wake-up.
+  }
+}
+
+async function lookUpAuthorCounts(game, authors) {
+  const cache = await readAuthorCountCache();
+  const counts = {};
+  const missing = new Map();
+  for (const author of authors) {
+    const key = Core.authorEntryKey({ ...author, game });
+    const entry = cache.get(key);
+    if (entry && Date.now() - entry.at < AUTHOR_COUNT_TTL_MS) counts[key] = entry.count;
+    else missing.set(key, author);
+  }
+  if (!missing.size) return { ok: true, counts };
+  const waitMs = authorCountBackoffUntil - Date.now();
+  if (waitMs > 0) return { ok: false, retryAfterMs: waitMs, error: "Nexus author counts are paused." };
+
+  const failed = (retryAfterMs, error) => {
+    authorCountBackoffUntil = Date.now() + retryAfterMs;
+    return { ok: false, retryAfterMs, error };
+  };
+  const headers = apiHeaders("");
+  delete headers.apikey;
+  let data;
+  try {
+    const response = await timedFetch(GRAPHQL_URL, {
+      method: "POST",
+      credentials: "omit",
+      headers,
+      body: JSON.stringify(ApiCore.buildAuthorCountsRequest(game, Array.from(missing.values())))
+    });
+    if (!response.ok) {
+      const refused = response.status === 429 || response.status === 403;
+      return failed(refused ? 10 * 60000 : 60000, `Nexus author-count request failed (${response.status}).`);
+    }
+    const payload = await response.json();
+    if (payload.errors && payload.errors.length) return failed(10 * 60000, payload.errors[0].message || "Nexus returned a GraphQL error.");
+    data = payload.data || {};
+  } catch (error) {
+    return failed(60000, error.message || "Network error.");
+  }
+  Array.from(missing.keys()).forEach((key, index) => {
+    const total = Number(data[`count${index}`] && data[`count${index}`].totalCount);
+    if (!Number.isSafeInteger(total) || total < 0) return;
+    counts[key] = total;
+    cache.delete(key);
+    cache.set(key, { count: total, at: Date.now() });
+  });
+  await saveAuthorCountCache();
+  return { ok: true, counts };
+}
+
+function fetchAuthorModCounts(request) {
+  const game = Core.normaliseGame(request && request.gameDomainName);
+  const authors = (Array.isArray(request && request.authors) ? request.authors : [])
+    .map(author => ({ username: String(author && author.username || "").trim(), userId: String(author && author.userId || "").trim() }))
+    .filter(author => author.userId ? /^\d{1,12}$/.test(author.userId) : author.username && author.username.length <= 100)
+    .slice(0, AUTHOR_COUNT_MAX_AUTHORS);
+  if (!Core.isGameSlug(game)) return Promise.resolve({ ok: false, error: "Unknown game." });
+  // One request at a time, whichever tab asks.
+  const result = authorCountTail.then(() => lookUpAuthorCounts(game, authors));
+  authorCountTail = result.catch(() => {});
+  return result;
+}
+
 const LEGACY_AUTHOR_BATCH_SIZE = 20;
 
 async function graphQlRequest(query, variables, apiKey) {
@@ -1076,6 +1173,7 @@ function handleRuntimeMessage(message, sender) {
   if (message && message.type === "nexus-api-filter-stats") return fetchFilterStats(message.request);
   if (message && message.type === "nexus-api-language-counts") return fetchLanguageCounts(message.request);
   if (message && message.type === "nexus-api-category-counts") return fetchCategoryCounts(message.request);
+  if (message && message.type === "nexus-author-counts") return fetchAuthorModCounts(message.request);
   if (message && message.type === "reconcile-keep-protection") return reconcileKeepProtection();
   return undefined;
 }

@@ -102,6 +102,26 @@
     });
   }
 
+  // One request that counts the mods each listed author has in one game.
+  function buildAuthorCountsRequest(gameDomainName, authors) {
+    const game = String(gameDomainName || DEFAULT_GAME).trim().toLocaleLowerCase();
+    const list = Array.isArray(authors) ? authors : [];
+    const variables = {};
+    list.forEach((author, index) => {
+      const userId = String(author && author.userId || "").trim();
+      variables[`author${index}`] = {
+        op: "AND",
+        gameDomainName: equals([game]),
+        ...(userId ? { uploaderId: equals([userId]) } : { uploader: equals([author && author.username]) })
+      };
+    });
+    const parameters = list.map((_author, index) => `$author${index}: ModsFilter`).join(", ");
+    const fields = list.map((_author, index) =>
+      `  count${index}: mods(viewUploaderHidden: false, viewUserBlockedContent: true, filter: $author${index}, count: 1) { totalCount }`
+    ).join("\n");
+    return { query: `query authorModCounts(${parameters}) {\n${fields}\n}`, variables };
+  }
+
   function normaliseApiMod(value, fallbackGame) {
     const input = value || {};
     const uploader = input.uploader || {};
@@ -137,6 +157,7 @@
     API_BATCH_SIZE,
     SORTS,
     authorExclusions,
+    buildAuthorCountsRequest,
     buildModsVariables,
     buildStreamVariables,
     excludedModIds,

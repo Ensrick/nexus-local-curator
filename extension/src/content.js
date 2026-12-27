@@ -42,6 +42,10 @@
   let catalogueContextSignature = "";
   let catalogueQuerySignature = "";
   let observedLocation = location.href;
+  // The game whose listing this tab shows, or the last listing the user had in
+  // front of them when this tab opened.
+  let browsedGame = "";
+  let savedBrowsedGame = "";
   let curatedError = "";
   let apiKeyConfigured = false;
   let curatedRefreshNotBefore = 0;
@@ -96,7 +100,11 @@
     (gameDomainName, authors) => sendRuntimeMessage({ type: "nexus-author-counts", request: { gameDomainName, authors } }),
     () => {
       for (const tile of document.querySelectorAll(TILE_SELECTOR)) {
-        if (!tile.classList.contains("nlc-hidden")) showAuthorCount(tile, Core.readModTile(tile));
+        if (tile.classList.contains("nlc-hidden")) continue;
+        const mod = Core.readModTile(tile);
+        showAuthorCount(tile, mod);
+        // Knowing the count can change which game Exclude means on a profile.
+        if (mod && isAuthorCataloguePage()) ensureControls(tile, mod, Core.decisionFor(state, mod));
       }
     }
   );
@@ -133,6 +141,9 @@
     streamCursors = stored.streamCursors && typeof stored.streamCursors === "object" ? { ...stored.streamCursors } : {};
     state = Core.stateFromStorage(stored);
     rebuildAuthorIndexes();
+    savedBrowsedGame = Core.normaliseGame(stored.browsedGame);
+    if (!browsedGame && Core.isGameSlug(savedBrowsedGame)) browsedGame = savedBrowsedGame;
+    rememberBrowsedGame();
     if (stored.schemaVersion !== Core.SCHEMA_VERSION || Object.prototype.hasOwnProperty.call(stored, "blockedMods")) {
       await saveRecoverySnapshot(Core.normaliseState(stored));
       const retiredHiddenAuthorsBackup = !stored.retiredHiddenAuthorsBackup && Array.isArray(stored.reviewedAuthors) && stored.reviewedAuthors.length
@@ -251,10 +262,30 @@
     return button;
   }
 
+  function rememberBrowsedGame() {
+    const game = listingGame();
+    if (!game || document.visibilityState === "hidden") return;
+    browsedGame = game;
+    if (game === savedBrowsedGame) return;
+    savedBrowsedGame = game;
+    Promise.resolve(browser.storage.local.set({ browsedGame: game })).catch(console.warn);
+  }
+
+  // The game an Exclude on this card applies to. An author's profile mixes all
+  // their games, and Exclude there is about the author, so it means the game
+  // being browsed, unless the author has no mods for that game.
+  function excludeGame(mod) {
+    if (!browsedGame || !isAuthorCataloguePage()) return mod.game;
+    return authorModCounts.get(mod.author, browsedGame) === 0 ? mod.game : browsedGame;
+  }
+
   function ensureControls(tile, mod, decision) {
-    const blocked = isAuthorBlocked(mod.author, mod.game);
-    const protectedByKeep = isAuthorProtected(mod.author, mod.game);
-    const game = Core.gameName(mod.game);
+    const authorGame = excludeGame(mod);
+    const blocked = isAuthorBlocked(mod.author, authorGame);
+    const protectedByKeep = isAuthorProtected(mod.author, authorGame);
+    const game = Core.gameName(authorGame);
+    // Say which game wherever the page itself does not.
+    const inGame = pageGame() === authorGame ? "" : ` in ${game}`;
     let controls = tile.querySelector(":scope > .nlc-controls");
     if (!controls) {
       controls = document.createElement("div");
@@ -289,7 +320,8 @@
     }
     if (block) {
       block.disabled = protectedByKeep;
-      block.textContent = protectedByKeep ? "Kept author" : (blocked ? "Include" : "Exclude");
+      block.dataset.nlcGame = authorGame;
+      block.textContent = protectedByKeep ? "Kept author" : `${blocked ? "Include" : "Exclude"}${inGame}`;
       if (protectedByKeep) delete block.dataset.nlcAction;
       else block.dataset.nlcAction = blocked ? "unblock-author" : "block-author";
       block.setAttribute("aria-pressed", blocked ? "true" : "false");
@@ -1624,9 +1656,11 @@
     }
     const { tile, mod } = modForAction(target);
     if (!mod) return;
+    // Exactly the game the clicked button named.
+    const authorGame = target.dataset.nlcGame || mod.game;
     if (action === "block-author") {
       if (!mod.author.username && !mod.author.userId) return;
-      if (isAuthorProtected(mod.author, mod.game)) {
+      if (isAuthorProtected(mod.author, authorGame)) {
         ensureControls(tile, mod, Core.decisionFor(state, mod));
         return;
       }
@@ -1634,15 +1668,15 @@
       if (!isAuthorCataloguePage()) tile.classList.add("nlc-hidden");
       const paintedAt = performance.now();
       const updateStartedAt = performance.now();
-      const author = applyAuthorDecisionLocally("blocked", mod.author, mod.game);
-      hideTilesForAuthor(mod.author, mod.game);
+      const author = applyAuthorDecisionLocally("blocked", mod.author, authorGame);
+      hideTilesForAuthor(mod.author, authorGame);
       enqueuePersistence(Core.authorDecisionStorageKey(author), { kind: "author", status: "blocked", author });
       reportActionPerformance(action, actionStartedAt, paintedAt, updateStartedAt);
     } else if (action === "unblock-author") {
       if (!mod.author.username && !mod.author.userId) return;
       target.disabled = true;
       const updateStartedAt = performance.now();
-      const author = applyAuthorDecisionLocally("included", mod.author, mod.game);
+      const author = applyAuthorDecisionLocally("included", mod.author, authorGame);
       enqueuePersistence(Core.authorDecisionStorageKey(author), { kind: "author", status: "included", author });
       scheduleApply(0);
       reportActionPerformance(action, actionStartedAt, updateStartedAt, updateStartedAt);
@@ -1690,15 +1724,19 @@
     setTimeout(forceFilterRefresh, 0);
   });
 
+  document.addEventListener("visibilitychange", rememberBrowsedGame);
+  window.addEventListener("focus", rememberBrowsedGame);
   window.addEventListener("popstate", forceFilterRefresh);
   setInterval(() => {
     if (location.href === observedLocation) return;
     observedLocation = location.href;
+    rememberBrowsedGame();
     forceFilterRefresh();
   }, 250);
 
   browser.storage.onChanged.addListener((changes, area) => {
     if (area !== "local") return;
+    if (changes.browsedGame) savedBrowsedGame = Core.normaliseGame(changes.browsedGame.newValue);
     const journalChanges = Object.entries(changes).filter(([key]) =>
       Core.isDecisionKey(key)
     );

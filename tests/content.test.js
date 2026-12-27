@@ -167,7 +167,7 @@ test("author catalogues ignore Exclude but still hide individual Keep and Skip d
   const tiles = dom.window.document.querySelectorAll('[data-e2eid="mod-tile"]');
   assert.equal(tiles[0].classList.contains("nlc-hidden"), false);
   assert.equal(tiles[1].classList.contains("nlc-hidden"), true);
-  assert.equal(tiles[0].querySelector(".nlc-block-author").textContent, "Include");
+  assert.equal(tiles[0].querySelector(".nlc-block-author").textContent, "Include in Skyrim Special Edition");
 
   dom.window.document.querySelector('[data-nlc-action="toggle-skipped"]').click();
   await new Promise(resolve => setTimeout(resolve, 100));
@@ -180,7 +180,7 @@ test("author catalogues ignore Exclude but still hide individual Keep and Skip d
 
   tiles[0].querySelector('[data-nlc-action="unblock-author"]').click();
   await new Promise(resolve => setTimeout(resolve, 100));
-  assert.equal(tiles[0].querySelector(".nlc-block-author").textContent, "Exclude");
+  assert.equal(tiles[0].querySelector(".nlc-block-author").textContent, "Exclude in Skyrim Special Edition");
 
   tiles[0].querySelector('[data-nlc-action="keep"]').click();
   await new Promise(resolve => setTimeout(resolve, 320));

@@ -126,7 +126,7 @@ function tile(game, id, author) {
   </div></div>`;
 }
 
-async function page(t, url, body, stored) {
+async function page(t, url, body, stored, authorCounts = () => ({ ok: false })) {
   const dom = new JSDOM(`<!doctype html><body>${body}</body>`, { url, runScripts: "outside-only" });
   t.after(() => dom.window.close());
   const messages = [];
@@ -139,6 +139,7 @@ async function page(t, url, body, stored) {
       getManifest: () => ({ version: "test" }),
       sendMessage: async message => {
         messages.push(structuredClone(message));
+        if (message.type === "nexus-author-counts") return authorCounts(message);
         if (message.type === "persist-local-delta") stored[message.key] = structuredClone(message.value);
         return { ok: true, nodes: [], totalCount: 0 };
       }
@@ -179,20 +180,53 @@ test("the Skyrim SE listing still hides its excluded authors and ignores other g
   assert.match(view.status(), /1 excluded authors/);
 });
 
-test("on a profile with several games each card controls only its own game", async t => {
+test("on a profile opened without browsing a game, each card controls and names its own game", async t => {
   const stored = { schemaVersion: 7, blockedAuthors: [alice], gameBlockedAuthors: [], reviewedAuthors: [], modDecisions: [], settings: { showPageStatus: true } };
   const view = await page(t, "https://www.nexusmods.com/profile/Alice/mods", `<div class="grid">${tile(SSE, 1, alice)}${tile(SDTD, 2, alice)}</div>`, stored);
   const labels = () => view.tiles.map(item => item.querySelector(".nlc-block-author").textContent);
-  assert.deepEqual(labels(), ["Include", "Exclude"]);
+  const [sse, sdtd] = ["Skyrim Special Edition", "7 Days to Die"];
+  assert.deepEqual(labels(), [`Include in ${sse}`, `Exclude in ${sdtd}`]);
   view.tiles[1].querySelector('[data-nlc-action="block-author"]').click();
   await wait(140);
-  assert.deepEqual(labels(), ["Include", "Include"]);
+  assert.deepEqual(labels(), [`Include in ${sse}`, `Include in ${sdtd}`]);
   view.tiles[0].querySelector('[data-nlc-action="unblock-author"]').click();
   await wait(140);
-  assert.deepEqual(labels(), ["Exclude", "Include"]);
+  assert.deepEqual(labels(), [`Exclude in ${sse}`, `Include in ${sdtd}`]);
   const state = Core.stateFromStorage(stored);
   assert.equal(Core.isAuthorBlocked(state, alice, SSE), false);
   assert.equal(Core.isAuthorBlocked(state, alice, SDTD), true);
+});
+
+test("Exclude on a profile means the game being browsed, whichever card is clicked", async t => {
+  const stored = { schemaVersion: 7, blockedAuthors: [], gameBlockedAuthors: [], reviewedAuthors: [], modDecisions: [], settings: { showPageStatus: true } };
+  await page(t, `https://www.nexusmods.com/games/${SDTD}/mods`, tile(SDTD, 1, alice), stored);
+  assert.equal(stored.browsedGame, SDTD, "a listing is remembered");
+
+  const view = await page(t, "https://www.nexusmods.com/profile/Alice/mods", tile("fallout4", 5, alice) + tile(SDTD, 1, alice), stored);
+  const labels = () => view.tiles.map(item => item.querySelector(".nlc-block-author").textContent);
+  assert.deepEqual(labels(), ["Exclude in 7 Days to Die", "Exclude in 7 Days to Die"]);
+  view.tiles[0].querySelector('[data-nlc-action="block-author"]').click();
+  await wait(140);
+  assert.deepEqual(labels(), ["Include in 7 Days to Die", "Include in 7 Days to Die"]);
+  assert.equal(stored[gameJournal(alice)].status, "blocked");
+  assert.equal(stored[gameJournal(alice, "fallout4")], undefined);
+
+  // Keep and Skip are about one mod, so they stay with the card's game.
+  view.tiles[0].querySelector('[data-nlc-action="skip"]').click();
+  await wait(140);
+  assert.equal(Core.decisionFor(Core.stateFromStorage(stored), { game: "fallout4", modId: "5" }).status, "skip");
+  assert.equal(stored.browsedGame, SDTD, "a profile is not a listing");
+});
+
+test("a profile falls back to the card's game when the author has nothing in the browsed game", async t => {
+  const stored = { schemaVersion: 7, browsedGame: SDTD, blockedAuthors: [], gameBlockedAuthors: [], reviewedAuthors: [], modDecisions: [], settings: {} };
+  const counts = ({ request }) => ({ ok: true, counts: Object.fromEntries(request.authors.map(author => [`${request.gameDomainName}|id:${author.userId}`, request.gameDomainName === SDTD ? 0 : 2])) });
+  const view = await page(t, "https://www.nexusmods.com/profile/Alice/mods", tile("fallout4", 5, alice), stored, counts);
+  assert.equal(view.tiles[0].querySelector(".nlc-block-author").textContent, "Exclude in Fallout 4");
+  view.tiles[0].querySelector('[data-nlc-action="block-author"]').click();
+  await wait(140);
+  assert.equal(stored[gameJournal(alice, "fallout4")].status, "blocked");
+  assert.equal(stored[gameJournal(alice)], undefined);
 });
 
 test("the Tracking Centre judges each row by that mod's game", async t => {

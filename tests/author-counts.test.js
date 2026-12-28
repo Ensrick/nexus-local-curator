@@ -90,7 +90,7 @@ async function page(t, url, body, stored, onMessage = message => answer(message.
       sendMessage: async message => {
         if (message.type === "persist-local-delta") stored[message.key] = structuredClone(message.value);
         if (message.type === "nexus-api-batch") {
-          return { ok: true, totalCount: 1, streamEndPage: 1, nodes: [{ modId: 9, name: "Streamed", uploader: { memberId: "10", name: "Alice" }, game: { domainName: message.request.gameDomainName } }] };
+          return { ok: true, totalCount: 1, streamEndPage: 1, nodes: [{ modId: 9, name: "Streamed", updatedAt: "2024-06-20T12:00:00Z", createdAt: "2021-08-15T12:00:00Z", uploader: { memberId: "10", name: "Alice" }, game: { domainName: message.request.gameDomainName } }] };
         }
         if (message.type !== "nexus-author-counts") return { ok: true };
         asked.push(structuredClone(message.request));
@@ -183,7 +183,17 @@ test("review stream cards show the count after the name", async t => {
   await wait(900);
   const line = view.document.querySelector("[data-nlc-api-tile] .nlc-api-author");
   assert.deepEqual(Array.from(line.children, item => item.textContent), ["by", "Alice", `(${big}/${big})`]);
+  assert.equal(view.document.querySelector("[data-nlc-api-tile] .nlc-mod-dates").textContent, "Updated 20 Jun 2024Uploaded 15 Aug 2021");
   assert.equal(view.asked.length, 1, "the same author is not looked up again");
+});
+
+test("cards the extension builds show the updated and uploaded dates, and leave unknown ones out", () => {
+  const { document } = new JSDOM("").window;
+  const dates = mod => Array.from(Core.modDatesLine(document, mod).children, item => [item.textContent, item.dateTime]);
+  assert.deepEqual(dates({ updatedAt: "2024-06-20T12:00:00Z", createdAt: "2021-08-15T12:00:00Z" }), [
+    ["Updated 20 Jun 2024", "2024-06-20T12:00:00.000Z"], ["Uploaded 15 Aug 2021", "2021-08-15T12:00:00.000Z"]
+  ]);
+  assert.deepEqual(dates({ updatedAt: "", createdAt: "not a date" }), []);
 });
 
 test("cards still work when Nexus does not answer", async t => {
@@ -283,11 +293,12 @@ test("the curated catalogue shows the count after the byline name", async t => {
     runtime: {
       getManifest: () => ({ version: "test" }), openOptionsPage() {},
       sendMessage: async message => message.type === "nexus-author-counts" ? answer(message.request) : {
-        ok: true, totalCount: 1, nodes: [{ modId: 5, name: "Mod", uploader: { memberId: "10", name: "Alice" }, game: { domainName: message.request.gameDomainName } }]
+        ok: true, totalCount: 1, nodes: [{ modId: 5, name: "Mod", updatedAt: "2024-06-20T12:00:00Z", createdAt: "2021-08-15T12:00:00Z", uploader: { memberId: "10", name: "Alice" }, game: { domainName: message.request.gameDomainName } }]
       }
     }
   };
   for (const file of ["shared.js", "api-core.js", "catalog.js"]) dom.window.eval(source[file]);
   await wait(40);
   assert.equal(dom.window.document.querySelector(".byline").textContent, "by Alice(7/7)");
+  assert.equal(dom.window.document.querySelector(".mod-card .nlc-mod-dates").textContent, "Updated 20 Jun 2024Uploaded 15 Aug 2021");
 });

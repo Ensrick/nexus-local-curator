@@ -171,7 +171,7 @@
       actionButton("Skip", "skip", mod.key),
       exclude
     );
-    body.append(heading, byline, summary, metadata, actions);
+    body.append(heading, byline, Core.modDatesLine(document, mod), summary, metadata, actions);
     article.appendChild(body);
     return article;
   }

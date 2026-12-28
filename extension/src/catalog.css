@@ -23,7 +23,7 @@ button:disabled { cursor: wait; opacity: 0.55; }
 .catalog-status { min-height: 1.5rem; margin: 0.9rem 0; color: #9de0b8; }
 .catalog-status.error { color: #ffb3b3; }
 .catalog-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(19rem, 1fr)); gap: 1rem; }
-.mod-card { display: flex; height: 24rem; min-height: 24rem; flex-direction: column; overflow: hidden; border: 1px solid #3b3b3b; border-radius: 0.7rem; background: #222; box-shadow: 0 0.8rem 2rem rgba(0, 0, 0, 0.2); content-visibility: auto; contain-intrinsic-size: auto 24rem; }
+.mod-card { display: flex; min-height: 24rem; flex-direction: column; overflow: hidden; border: 1px solid #3b3b3b; border-radius: 0.7rem; background: #222; box-shadow: 0 0.8rem 2rem rgba(0, 0, 0, 0.2); content-visibility: auto; contain-intrinsic-size: auto 27rem; }
 .mod-image { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; background: #111; }
 .mod-image.placeholder { display: grid; place-items: center; color: #777; }
 .mod-body { display: flex; flex: 1; flex-direction: column; padding: 0.9rem; }
@@ -32,6 +32,8 @@ button:disabled { cursor: wait; opacity: 0.55; }
 .mod-body a:hover { text-decoration: underline; }
 .byline { margin: 0.45rem 0; font-size: 0.85rem; }
 .nlc-author-count { margin-left: 0.35em; color: #aaa; }
+.nlc-mod-dates { display: flex; flex-wrap: wrap; gap: 0 0.75em; color: #aaa; font-size: 0.78rem; }
+.nlc-mod-dates time { white-space: nowrap; }
 .summary-text { overflow: hidden; margin: 0.45rem 0; color: #c8c8c8; font-size: 0.87rem; line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; }
 .metadata { margin-top: auto; color: #999; font-size: 0.78rem; }
 .card-actions { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.8rem; padding-top: 0.8rem; border-top: 1px solid #3b3b3b; }

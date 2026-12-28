@@ -746,7 +746,7 @@
     const metadata = document.createElement("div");
     metadata.className = "nlc-api-metadata";
     metadata.textContent = `${mod.category || "Uncategorised"} · ${mod.downloads.toLocaleString()} downloads · ${mod.endorsements.toLocaleString()} endorsements`;
-    body.append(title, authorLine, summary, metadata);
+    body.append(title, authorLine, Core.modDatesLine(document, mod), summary, metadata);
     tile.appendChild(body);
     return tile;
   }

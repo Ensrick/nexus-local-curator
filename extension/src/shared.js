@@ -226,6 +226,23 @@
     badge.title = `${unskipped} not skipped, out of ${total} ${mods.total === 1 ? "mod" : "mods"} for ${gameName(game)}`;
   }
 
+  // "Updated 20 Feb 2019  Uploaded 18 Feb 2019" for the cards this extension
+  // builds itself; Nexus's own cards already show both. Unknown dates are left out.
+  function modDatesLine(document, mod) {
+    const line = document.createElement("div");
+    line.className = "nlc-mod-dates";
+    for (const [label, value] of [["Updated", mod.updatedAt], ["Uploaded", mod.createdAt]]) {
+      const date = new Date(value || NaN);
+      if (Number.isNaN(date.getTime())) continue;
+      const item = document.createElement("time");
+      item.dateTime = date.toISOString();
+      item.textContent = `${label} ${date.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" })}`;
+      item.title = `${label} ${date.toLocaleString()}`;
+      line.appendChild(item);
+    }
+    return line;
+  }
+
   function modDecisionStorageKey(mod) {
     return `${MOD_DECISION_PREFIX}${encodeURIComponent(modKey(mod))}`;
   }
@@ -701,6 +718,7 @@
     isDecisionKey,
     isGameSlug,
     showAuthorModCount,
+    modDatesLine,
     journalAuthor,
     modKey,
     modDecisionStorageKey,
